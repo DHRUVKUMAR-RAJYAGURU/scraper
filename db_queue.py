@@ -13,12 +13,12 @@ import time
 from datetime import datetime
 import pymysql
 
-# Database Configuration with standard defaults
-MYSQL_HOST = os.getenv("MYSQL_HOST", "2.24.198.101")
+# Database Configuration from environment
+MYSQL_HOST = os.getenv("MYSQL_HOST")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
-MYSQL_USER = os.getenv("MYSQL_USER", "root")
-MYSQL_PASS = os.getenv("MYSQL_PASS", "Root@123456")
-MYSQL_DB = os.getenv("MYSQL_DB", "google_shopping")
+MYSQL_USER = os.getenv("MYSQL_USER")
+MYSQL_PASS = os.getenv("MYSQL_PASS")
+MYSQL_DB = os.getenv("MYSQL_DB")
 
 # Default Scrape Mode: 'remaining' or 'full'
 SCRAPE_MODE = os.getenv("SCRAPE_MODE", "remaining").lower()
@@ -135,6 +135,8 @@ def filter_urls_by_competitor(urls: list, mode: str = None, default_name: str = 
     return filter_pending_urls(default_name, urls, competitor_id=default_id, mode=mode)
 
 def get_connection():
+    if not all([MYSQL_HOST, MYSQL_USER, MYSQL_PASS, MYSQL_DB]):
+        raise ValueError("Missing database configuration in environment (MYSQL_HOST, MYSQL_USER, MYSQL_PASS, MYSQL_DB)")
     for attempt in range(5):
         try:
             return pymysql.connect(

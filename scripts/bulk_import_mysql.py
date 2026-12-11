@@ -11,11 +11,11 @@ import json
 import pymysql
 from datetime import datetime
 
-MYSQL_HOST = os.getenv("MYSQL_HOST", "2.24.198.101")
+MYSQL_HOST = os.getenv("MYSQL_HOST")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
-MYSQL_USER = os.getenv("MYSQL_USER", "root")
-MYSQL_PASS = os.getenv("MYSQL_PASS", "Root@123456")
-MYSQL_DB = os.getenv("MYSQL_DB", "google_shopping")
+MYSQL_USER = os.getenv("MYSQL_USER")
+MYSQL_PASS = os.getenv("MYSQL_PASS")
+MYSQL_DB = os.getenv("MYSQL_DB")
 
 COMPETITORS_CONFIG = [
     {
@@ -84,6 +84,8 @@ def clean_date(v):
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def run_import():
+    if not all([MYSQL_HOST, MYSQL_USER, MYSQL_PASS, MYSQL_DB]):
+        raise ValueError("Missing database configuration in environment (MYSQL_HOST, MYSQL_USER, MYSQL_PASS, MYSQL_DB)")
     print(f"Connecting to MySQL ({MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DB})...")
     conn = pymysql.connect(
         host=MYSQL_HOST,

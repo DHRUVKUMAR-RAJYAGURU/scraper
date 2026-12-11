@@ -35,11 +35,11 @@ on:
         default: "0.5"
 
 env:
-  MYSQL_HOST: ${{ secrets.MYSQL_HOST || '2.24.198.101' }}
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
   MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
-  MYSQL_USER: ${{ secrets.MYSQL_USER || 'root' }}
-  MYSQL_PASS: ${{ secrets.MYSQL_PASS || 'Root@123456' }}
-  MYSQL_DB: ${{ secrets.MYSQL_DB || 'google_shopping' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
   SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
 
 jobs:
@@ -195,11 +195,11 @@ jobs:
           MAX_URLS_PER_SITEMAP: ${{ github.event.inputs.urls_per_sitemap }}
           MAX_WORKERS:          ${{ github.event.inputs.max_workers }}
           REQUEST_DELAY:        ${{ github.event.inputs.request_delay }}
-          MYSQL_HOST:           ${{ secrets.MYSQL_HOST || '2.24.198.101' }}
+          MYSQL_HOST:           ${{ secrets.MYSQL_HOST }}
           MYSQL_PORT:           ${{ secrets.MYSQL_PORT || '3306' }}
-          MYSQL_USER:           ${{ secrets.MYSQL_USER || 'root' }}
-          MYSQL_PASS:           ${{ secrets.MYSQL_PASS || 'Root@123456' }}
-          MYSQL_DB:             ${{ secrets.MYSQL_DB || 'google_shopping' }}
+          MYSQL_USER:           ${{ secrets.MYSQL_USER }}
+          MYSQL_PASS:           ${{ secrets.MYSQL_PASS }}
+          MYSQL_DB:             ${{ secrets.MYSQL_DB }}
           SCRAPE_MODE:          ${{ github.event.inputs.scrape_mode || 'remaining' }}
         run: |
           echo "========================================"

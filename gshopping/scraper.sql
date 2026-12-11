@@ -1,4 +1,3 @@
--- Active: 1781005187826@@2.24.198.101@3306@google_shopping
 SET statement_timeout = '5min';
 
 SELECT

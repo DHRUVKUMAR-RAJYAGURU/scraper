@@ -57,11 +57,11 @@ on:
 
 env:
   SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
-  MYSQL_HOST: "2.24.198.101"
-  MYSQL_PORT: "3306"
-  MYSQL_USER: "root"
-  MYSQL_PASS: "Root@123456"
-  MYSQL_DB: "google_shopping"
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
 
 jobs:
   plan:
