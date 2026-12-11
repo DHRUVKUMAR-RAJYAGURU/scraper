@@ -3361,6 +3361,36 @@ def get_product_about_info(driver):
     return json.dumps(product_info)
 
 
+def resolve_google_goto_url(raw_url):
+    """Resolve Google Shopping /goto redirect URLs to their destination URL."""
+    if not raw_url:
+        return ""
+    cleaned = str(raw_url).strip()
+    try:
+        parsed = urlparse(cleaned)
+        if "google." in (parsed.netloc or "").lower() and parsed.path.rstrip("/") == "/goto":
+            import requests
+            resp = requests.get(
+                cleaned,
+                allow_redirects=False,
+                stream=True,
+                timeout=10,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                },
+            )
+            try:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = (resp.headers.get("Location") or "").strip()
+                    if location.startswith("http"):
+                        return location
+            finally:
+                resp.close()
+    except Exception:
+        pass
+    return cleaned
+
+
 def normalize_url_path_slug(raw_url):
     """Return normalized last path segment (slug), removing query/fragment."""
     try:
@@ -3821,7 +3851,8 @@ def populate_offers_for_selected_product(driver, result, product_id, osb_url, fa
         osb_position = sellers.index(search_seller) + 1
         for competitor in competitors:
             if competitor['seller'] == search_seller:
-                seller_slug = normalize_url_path_slug(competitor.get('seller_url', ''))
+                resolved_seller_url = resolve_google_goto_url(competitor.get('seller_url', ''))
+                seller_slug = normalize_url_path_slug(resolved_seller_url)
                 osb_id = seller_slug
                 target_slug = normalize_url_path_slug(osb_url)
                 if seller_slug and target_slug:
