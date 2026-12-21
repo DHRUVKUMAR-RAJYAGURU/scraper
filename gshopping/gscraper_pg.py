@@ -1285,8 +1285,23 @@ def sync_csv_to_db(csv_path):
                 pass
 
 
-def get_pending_count_from_db():
-    """Get the lightweight count of enabled products with 'pending' scraping_status."""
+def _build_pr_issue_filter(pr_issue_type=None, alias=""):
+    """Build optional SQL WHERE fragment to scope scraping to a PR issue type.
+    When empty/None, preserves the existing global queue behavior.
+    """
+    val = str(pr_issue_type or "").strip()
+    if not val:
+        return "", ()
+    col = f"{alias}pr_issue_type" if alias else "pr_issue_type"
+    if val.lower() == "all":
+        return f" AND {col} IS NOT NULL AND TRIM({col}) != ''", ()
+    return f" AND {col} = %s", (val,)
+
+
+def get_pending_count_from_db(pr_issue_type=None):
+    """Get the lightweight count of enabled products with 'pending' scraping_status.
+    When pr_issue_type is supplied, counts only rows matching that PR issue type.
+    """
     conn = None
     cursor = None
     try:
@@ -1295,6 +1310,14 @@ def get_pending_count_from_db():
         conn = pymysql.connect(host=mysql_host, port=mysql_port, user=mysql_user, password=mysql_pass, database=mysql_db)
         cursor = conn.cursor()
         create_tables_if_needed()
+        issue_sql, issue_params = _build_pr_issue_filter(pr_issue_type)
+        if issue_sql:
+            cursor.execute(
+                f"SELECT COUNT(*) FROM osb_products WHERE scraping_status = 'pending' AND status = 1{issue_sql}",
+                issue_params
+            )
+            return cursor.fetchone()[0]
+
         cursor.execute("SELECT COUNT(*) FROM osb_products WHERE scraping_status = 'pending' AND status = 1 AND priority > 0")
         priority_count = cursor.fetchone()[0]
         if priority_count > 0:
@@ -1402,7 +1425,7 @@ def release_expired_claims(ttl_minutes=60):
             except Exception:
                 pass
 
-def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60):
+def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_issue_type=None):
     """
     Atomically claim up to `limit` pending products using row locks (FOR UPDATE SKIP LOCKED).
     Requires columns: claimed_by, claimed_at; and supports scraping_status='claimed'.
@@ -1447,17 +1470,19 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60):
             conn.rollback()
             return pd.DataFrame()
 
-        # Check if there are pending priority products globally
-        cursor.execute(
-            "SELECT COUNT(*) FROM osb_products WHERE status = 1 AND scraping_status = %s AND priority > 0",
-            (PENDING_STATUS,)
-        )
-        has_priority = cursor.fetchone()[0] > 0
-
         # Atomic SELECT then UPDATE pattern for MySQL with retry queue ordering
+        issue_sql, issue_params = _build_pr_issue_filter(pr_issue_type, alias="p.")
         where_clause = "p.status = 1 AND p.scraping_status = %s"
-        if has_priority:
-            where_clause += " AND p.priority > 0"
+        if issue_sql:
+            where_clause += issue_sql
+        else:
+            # Check if there are pending priority products globally (existing behavior)
+            cursor.execute(
+                "SELECT COUNT(*) FROM osb_products WHERE status = 1 AND scraping_status = %s AND priority > 0",
+                (PENDING_STATUS,)
+            )
+            if cursor.fetchone()[0] > 0:
+                where_clause += " AND p.priority > 0"
 
         cursor.execute(
             f"""
@@ -1473,7 +1498,7 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60):
             LIMIT %s
             FOR UPDATE OF p SKIP LOCKED
             """,
-            (PENDING_STATUS, int(limit))
+            (PENDING_STATUS, *issue_params, int(limit))
         )
         picked_ids = [row[0] for row in cursor.fetchall()]
 
@@ -5010,8 +5035,10 @@ def main():
     parser.add_argument('--product-ids', type=str, default=None, help='Comma-separated list of product IDs to scrape directly')
     parser.add_argument('--total-accounts', type=int, default=8, help='Total number of GitHub accounts used for scraping')
     parser.add_argument('--use-free-proxies', action='store_true', help='Use free public proxies to scrape Google')
+    parser.add_argument('--pr-issue-type', type=str, default=os.environ.get("PR_ISSUE_TYPE", ""), help='Optional PR issue type filter (no_match, wrong_matches, missing_products, new_products, or all). Blank keeps existing global queue behavior.')
     
     args = parser.parse_args()
+    pr_issue_type = (args.pr_issue_type or "").strip() or None
     args.claim_limit = int(args.claim_limit) if args.claim_limit is not None else None
     if args.claim_ttl_minutes is None:
         args.claim_ttl_minutes = max(DEFAULT_CLAIM_TTL_MINUTES, int(math.ceil(args.max_runtime_hours * 60)) + 120)
@@ -5020,7 +5047,7 @@ def main():
 
     # Dynamic calculation of effective claim limit if no explicit claim limit is provided
     if args.claim_limit is None:
-        total_pending = get_pending_count_from_db()
+        total_pending = get_pending_count_from_db(pr_issue_type=pr_issue_type)
         calculated_limit = total_pending // (args.total_accounts * args.total_chunks)
         print(f"Dynamic claim limit based on global count: {total_pending} pending / ({args.total_accounts} accounts * {args.total_chunks} chunks) = {calculated_limit}")
         
@@ -5056,7 +5083,9 @@ def main():
     release_expired_claims(ttl_minutes=args.claim_ttl_minutes)
     
     # Fetch total pending products count first (extremely fast)
-    total_pending = get_pending_count_from_db()
+    if pr_issue_type:
+        print(f"PR issue type filter active: {pr_issue_type}")
+    total_pending = get_pending_count_from_db(pr_issue_type=pr_issue_type)
     if total_pending == 0:
         print("No pending products found in DB. All done!")
         sys.exit(0)
@@ -5079,7 +5108,7 @@ def main():
                 f"limit={effective_claim_limit} ttl={args.claim_ttl_minutes}m "
                 f"runtime={args.max_runtime_hours}h rate={args.products_per_hour}/h"
             )
-            chunk_df = claim_pending_products_from_db(limit=effective_claim_limit, worker_id=args.worker_id, ttl_minutes=args.claim_ttl_minutes)
+            chunk_df = claim_pending_products_from_db(limit=effective_claim_limit, worker_id=args.worker_id, ttl_minutes=args.claim_ttl_minutes, pr_issue_type=pr_issue_type)
             
         if chunk_df.empty:
             print("No claimable pending products found (or claim columns missing).")
@@ -5147,3 +5176,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+ 
