@@ -18,65 +18,134 @@ on:
         description: "Custom site URL (optional, overrides target selection if set)"
         required: false
         default: ""
-      total_sitemaps:
-        description: "Total sitemaps to process per site (0 = auto)"
-        default: "0"
-      sitemaps_per_job:
-        description: "Sitemaps per parallel job"
-        default: "1"
-      urls_per_sitemap:
-        description: "Max URLs per sitemap (0 = full scrape / unlimited)"
-        default: "0"
-      max_workers:
-        description: "Parallel requests per job"
-        default: "6"
-      request_delay:
-        description: "Delay between requests (seconds)"
-        default: "0.5"
       sitemap_url:
         description: "Custom sitemap URL override (optional, single site only)"
         required: false
         default: ""
+      scrape_mode:
+        description: "Scrape Mode: remaining (only unscraped pending URLs from DB) or full (all URLs)"
+        type: choice
+        required: true
+        default: "remaining"
+        options:
+          - "remaining"
+          - "full"
+      urls_per_runner:
+        description: "Max product URLs to scrape per parallel runner (recommended 300-400 to complete well within 4h)"
+        default: "350"
+      total_runners_per_site:
+        description: "Parallel runners per site (0 = auto-calculate based on URLs)"
+        default: "0"
+      max_total_urls:
+        description: "Max total URLs to scrape per site (0 = all / full)"
+        default: "0"
+      max_workers:
+        description: "Parallel requests per job"
+        default: "10"
+      request_delay:
+        description: "Delay between requests (seconds)"
+        default: "0.2"
+      total_sitemaps:
+        description: "Legacy: Total sitemaps (deprecated, auto-discovered)"
+        default: "0"
+      sitemaps_per_job:
+        description: "Legacy: Sitemaps per job (deprecated, now partitioned by URLs)"
+        default: "1"
+      urls_per_sitemap:
+        description: "Legacy: Max URLs per sitemap (0 = full scrape / unlimited)"
+        default: "0"
 
 env:
-  FTP_HOST: ${{ secrets.FTP_HOST || 'ftp-sandbox.1sb.pp.ua' }}
-  FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
-  FTP_USER: ${{ secrets.FTP_USER || 'onestop_ftp-sandbox' }}
-  FTP_PASS: ${{ secrets.FTP_PASS || 'OneStop123' }}
-  FTP_PATH: ${{ secrets.FTP_PATH || '/scrap/' }}
+  SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.generate_matrix.outputs.matrix }}
+      matrix: ${{ steps.build_matrix.outputs.matrix }}
+
+    # Service container for Cloudflare bypass during sitemap discovery
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:latest
+        ports:
+          - 8191:8191
+        options: --cap-add=SYS_ADMIN
+
     steps:
-      - name: Generate matrix for selected site(s)
+      - uses: actions/checkout@v4
+
+      - name: Wait for FlareSolverr to be ready
+        continue-on-error: true
+        run: |
+          echo "Waiting for FlareSolverr service to be ready..."
+          sleep 10
+          for i in {1..30}; do
+            if curl -s -f -X POST http://localhost:8191/v1 \
+              -H "Content-Type: application/json" \
+              -d '{"cmd": "sessions.list"}' > /dev/null 2>&1; then
+              echo "✓ FlareSolverr is ready!"
+              break
+            fi
+            echo "Attempt $i: FlareSolverr not ready yet..."
+            sleep 2
+            if [ $i -eq 30 ]; then
+              echo "⚠ FlareSolverr not ready after 60 seconds, continuing anyway..."
+              break
+            fi
+          done
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi cloudscraper lxml pymysql
+
+      - name: Discover all sitemaps, count products, and partition runners
         id: generate_matrix
         env:
           TARGET_SITE: ${{ github.event.inputs.target_site }}
           CUSTOM_URL: ${{ github.event.inputs.custom_url }}
           CUSTOM_SITEMAP: ${{ github.event.inputs.sitemap_url }}
-          TOTAL_SITEMAPS: ${{ github.event.inputs.total_sitemaps }}
-          PER_JOB: ${{ github.event.inputs.sitemaps_per_job }}
+          URLS_PER_RUNNER: ${{ github.event.inputs.urls_per_runner }}
+          TOTAL_RUNNERS_PER_SITE: ${{ github.event.inputs.total_runners_per_site }}
+          MAX_TOTAL_URLS: ${{ github.event.inputs.max_total_urls }}
+          FLARESOLVERR_URL: "http://localhost:8191/v1"
+          PROXY: ${{ secrets.PROXY || secrets.HTTPS_PROXY || '' }}
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_PORT: "21"
+          FTP_PATH: "/scrap"
         run: |
-          python3 - << 'EOF'
+          python3 -c "import textwrap, sys; exec(textwrap.dedent(sys.stdin.read()))" << 'EOF'
           import os
+          import sys
           import json
+          import math
+          import subprocess
           from urllib.parse import urlparse
 
           target = os.environ.get("TARGET_SITE", "ALL")
           custom_url = os.environ.get("CUSTOM_URL", "").strip()
           custom_sitemap = os.environ.get("CUSTOM_SITEMAP", "").strip()
-          total_input = int(os.environ.get("TOTAL_SITEMAPS", "0") or "0")
-          per_job = int(os.environ.get("PER_JOB", "2") or "2")
-          if per_job < 1:
-              per_job = 2
+          urls_per_runner = int(os.environ.get("URLS_PER_RUNNER", "1500") or "1500")
+          total_runners_input = int(os.environ.get("TOTAL_RUNNERS_PER_SITE", "0") or "0")
+          max_total_urls = int(os.environ.get("MAX_TOTAL_URLS", "0") or "0")
 
           all_sites = [
               {
                   "site_key": "discountlivingrooms",
-                  "competitor": "Discountlivingrooms",
+                  "competitor": "DiscountLivingRooms",
                   "url": "https://www.discountlivingrooms.com",
                   "sitemap_url": "https://www.discountlivingrooms.com/sitemaps/sitemap_discount.xml",
               },
@@ -84,23 +153,22 @@ jobs:
                   "site_key": "bedroomfurniturediscounts",
                   "competitor": "Bedroomfurniturediscounts",
                   "url": "https://www.bedroomfurniturediscounts.com",
-                  "sitemap_url": "https://www.bedroomfurniturediscounts.com/sitemaps/sitemap_bedroom.xml",
+                  "sitemap_url": "https://www.bedroomfurniturediscounts.com/sitemaps/sitemap.xml",
               },
               {
                   "site_key": "diningroomsoutlet",
-                  "competitor": "Diningroomsoutlet",
+                  "competitor": "DiningRoomsOutlet",
                   "url": "https://www.diningroomsoutlet.com",
-                  "sitemap_url": "https://www.diningroomsoutlet.com/sitemaps/sitemap_dining.xml",
+                  "sitemap_url": "https://www.diningroomsoutlet.com/sitemaps/sitemap_diningrooms.xml",
               },
               {
                   "site_key": "tvstandsoutlet",
-                  "competitor": "Tvstandsoutlet",
+                  "competitor": "TvStandsOutlet",
                   "url": "https://www.tvstandsoutlet.com",
                   "sitemap_url": "https://www.tvstandsoutlet.com/sitemaps/sitemap_tvstands.xml",
               },
           ]
 
-          selected = []
           if custom_url:
               domain = urlparse(custom_url).netloc.replace("www.", "").split(".")[0] or "custom"
               comp = domain.capitalize()
@@ -121,36 +189,214 @@ jobs:
           else:
               selected = [s for s in all_sites if s["site_key"] == "discountlivingrooms"]
 
-          matrix_items = []
-          for s in selected:
-              site_sitemap = custom_sitemap if (custom_sitemap and len(selected) == 1) else s["sitemap_url"]
-              total = total_input if total_input > 0 else 2
-              jobs = max(1, (total + per_job - 1) // per_job)
-              for i in range(jobs):
-                  matrix_items.append({
-                      "site_key": s["site_key"],
-                      "competitor": s["competitor"],
-                      "url": s["url"],
-                      "sitemap_url": site_sitemap,
-                      "offset": i * per_job,
-                      "limit": per_job,
-                  })
+          os.makedirs("url_chunks", exist_ok=True)
+          site_data = []
 
-          matrix_json = json.dumps(matrix_items)
-          print("Generated Matrix:", matrix_json)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"matrix={matrix_json}\n")
+          for s in selected:
+              site_key = s["site_key"]
+              competitor = s["competitor"]
+              site_url = s["url"]
+              site_sitemap = custom_sitemap if (custom_sitemap and len(selected) == 1) else s["sitemap_url"]
+              site_master_file = f"all_urls_{site_key}.txt"
+              print(f"\n============================================================")
+              print(f" Discovering all product URLs from sitemap: {site_key} ({competitor})")
+              print(f" Base URL: {site_url}")
+              print(f" Sitemap: {site_sitemap}")
+              print(f"============================================================")
+
+              env_copy = os.environ.copy()
+              env_copy["CURR_URL"] = site_url
+              env_copy["SITE_NAME"] = site_key
+              env_copy["SITEMAP_URL"] = site_sitemap
+              env_copy["MASTER_URLS_FILE"] = site_master_file
+              env_copy["COLLECT_URLS_ONLY"] = "1"
+
+              res = subprocess.run([sys.executable, "drl/dlr_scraper.py"], env=env_copy)
+              if res.returncode != 0:
+                  print(f"⚠ Warning: URL collection for {site_key} returned code {res.returncode}")
+
+              if not os.path.exists(site_master_file):
+                  print(f"⚠ No URL file generated for {site_key}, creating empty file.")
+                  with open(site_master_file, "w") as f:
+                      pass
+
+              with open(site_master_file, "r", encoding="utf-8") as f:
+                  urls = [line.strip() for line in f if line.strip() and line.strip().startswith("http")]
+
+              print(f"✓ Discovered {len(urls):,} URLs from sitemap for {site_key}")
+
+              if max_total_urls > 0 and max_total_urls < len(urls):
+                  print(f"Limiting {site_key} to first {max_total_urls:,} URLs as requested")
+                  urls = urls[:max_total_urls]
+
+              scrape_mode = os.environ.get("SCRAPE_MODE", "remaining").strip().lower()
+              if scrape_mode == "remaining":
+                  try:
+                      import db_queue
+                      canonical_name = {
+                          "discountlivingrooms": "Discount Living Rooms",
+                          "bedroomfurniturediscounts": "Bedroom Furniture Discounts",
+                          "diningroomsoutlet": "Dining Rooms Outlet",
+                          "tvstandsoutlet": "TV Stands Outlet"
+                      }.get(site_key, competitor)
+                      canonical_id = {
+                          "discountlivingrooms": 17025,
+                          "bedroomfurniturediscounts": 17024,
+                          "diningroomsoutlet": 17026,
+                          "tvstandsoutlet": 17031
+                      }.get(site_key, None)
+                      urls = db_queue.filter_pending_urls(canonical_name, urls, competitor_id=canonical_id, mode=scrape_mode)
+                      print(f"[{scrape_mode.upper()} MODE] {site_key} URLs to scrape after DB filter: {len(urls):,}")
+                  except Exception as ex_db:
+                      print(f"⚠ Could not filter DB pending URLs ({ex_db}), using all URLs.")
+
+              print(f"Loaded {len(urls):,} URLs for {site_key} ({competitor})")
+              site_data.append({
+                  "site_key": site_key,
+                  "competitor": competitor,
+                  "url": site_url,
+                  "sitemap_url": site_sitemap,
+                  "urls": urls,
+              })
+
+          total_all_urls = sum(len(d["urls"]) for d in site_data)
+          print(f"\nTotal product URLs across all selected sites: {total_all_urls:,}")
+
+          if total_all_urls == 0:
+              print("All URLs already scraped in DB! No runners needed.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("matrix=[]\n")
+                  f.write("total_urls=0\n")
+                  f.write("chunk_count=0\n")
+              sys.exit(0)
+
+          # GitHub Actions matrix maximum limit is 256 jobs. We safely cap at 250 parallel runners.
+          MAX_MATRIX_JOBS = 250
+
+          if total_runners_input > 0:
+              runners_budget = min(total_runners_input, MAX_MATRIX_JOBS)
+          else:
+              raw_runners = sum(math.ceil(len(d["urls"]) / urls_per_runner) for d in site_data if len(d["urls"]) > 0)
+              runners_budget = min(max(1, raw_runners), MAX_MATRIX_JOBS)
+
+          # Proportional allocation of parallel runners across sites
+          # Every single URL is assigned to a chunk without dropping ANY URLs!
+          allocations = {}
+          for d in site_data:
+              n_urls = len(d["urls"])
+              if n_urls == 0:
+                  allocations[d["site_key"]] = 0
+              elif len(site_data) == 1:
+                  allocations[d["site_key"]] = runners_budget
+              else:
+                  allocations[d["site_key"]] = max(1, round(runners_budget * (n_urls / total_all_urls)))
+
+          # Ensure total runners does not exceed MAX_MATRIX_JOBS
+          while sum(allocations.values()) > MAX_MATRIX_JOBS:
+              max_site = max(allocations, key=allocations.get)
+              allocations[max_site] -= 1
+
+          manifest = []
+          global_chunk_idx = 0
+
+          for d in site_data:
+              site_key = d["site_key"]
+              competitor = d["competitor"]
+              site_url = d["url"]
+              site_sitemap = d["sitemap_url"]
+              urls = d["urls"]
+              site_total_urls = len(urls)
+
+              if site_total_urls == 0:
+                  continue
+
+              site_chunks = max(1, allocations.get(site_key, 1))
+              urls_per_chunk = math.ceil(site_total_urls / site_chunks)
+
+              for i in range(site_chunks):
+                  start_idx = i * urls_per_chunk
+                  end_idx = min(start_idx + urls_per_chunk, site_total_urls)
+                  chunk_urls = urls[start_idx:end_idx]
+                  if not chunk_urls:
+                      continue
+                  chunk_file = f"url_chunks/{site_key}_chunk_{global_chunk_idx}.txt"
+                  with open(chunk_file, "w", encoding="utf-8") as cf:
+                      cf.write("\n".join(chunk_urls))
+
+                  manifest.append({
+                      "chunk_id": global_chunk_idx,
+                      "site_key": site_key,
+                      "competitor": competitor,
+                      "url": site_url,
+                      "sitemap_url": site_sitemap,
+                      "chunk_file": chunk_file,
+                      "chunk_index": i,
+                      "total_chunks": site_chunks,
+                      "url_count": len(chunk_urls),
+                  })
+                  global_chunk_idx += 1
+
+              print(f"Divided ALL {site_total_urls:,} URLs for {site_key} into {site_chunks} runners (~{urls_per_chunk:,} URLs/runner). 100% URLs covered.")
+
+          if not manifest:
+              print("No URLs or chunks discovered, creating fallback item.")
+              manifest.append({
+                  "chunk_id": 0,
+                  "site_key": "discountlivingrooms",
+                  "competitor": "DiscountLivingRooms",
+                  "url": "https://www.discountlivingrooms.com",
+                  "sitemap_url": "https://www.discountlivingrooms.com/sitemaps/sitemap_discount.xml",
+                  "chunk_file": "",
+                  "chunk_index": 0,
+                  "total_chunks": 1,
+                  "url_count": 0,
+              })
+
+          with open("url_chunks/manifest.json", "w", encoding="utf-8") as mf:
+              json.dump(manifest, mf, indent=2)
+          print(f"Total planned jobs across all sites: {len(manifest)}")
           EOF
+
+      - name: Build clean runner matrix
+        id: build_matrix
+        run: |
+          python3 -c "
+          import json, os
+          with open('url_chunks/manifest.json') as f:
+              manifest = json.load(f)
+          matrix_items = [{'chunk_id': item['chunk_id']} for item in manifest]
+          matrix_json = json.dumps({'include': matrix_items})
+          print(f'Total planned jobs across all sites: {len(matrix_items)}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as fo:
+              fo.write(f'matrix={matrix_json}\n')
+          "
+
+      - name: Upload URL chunks artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dlr_url_chunks
+          path: url_chunks/
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Upload master URL lists artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dlr_all_sitemap_urls
+          path: all_urls_*.txt
+          retention-days: 2
+          if-no-files-found: warn
 
   scrape:
     needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.matrix != ''
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    name: "Scrape (${{ matrix.site_key }} - offset ${{ matrix.offset }})"
+    name: "Scrape chunk ${{ matrix.chunk_id }}"
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix || '{"include":[]}') }}
 
     services:
       flaresolverr:
@@ -163,6 +409,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Wait for FlareSolverr to be ready
+        continue-on-error: true
         run: |
           echo "Waiting for FlareSolverr service to be ready..."
           sleep 10
@@ -176,9 +423,8 @@ jobs:
             echo "Attempt $i: FlareSolverr not ready yet..."
             sleep 2
             if [ $i -eq 30 ]; then
-              echo "❌ FlareSolverr failed to start after 60 seconds"
-              docker logs flaresolverr || true
-              exit 1
+              echo "⚠ FlareSolverr not ready after 60 seconds, continuing anyway..."
+              break
             fi
           done
 
@@ -190,35 +436,156 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cloudscraper
+          pip install requests beautifulsoup4 curl_cffi cloudscraper lxml pymysql
+
+      - name: Download URL chunks
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: dlr_url_chunks
+          path: url_chunks
 
       - name: Run scraper
         env:
-          CURR_URL: ${{ matrix.url }}
-          SITE_NAME: ${{ matrix.site_key }}
-          SITEMAP_URL: ${{ matrix.sitemap_url }}
-          SITEMAP_OFFSET: ${{ matrix.offset }}
-          MAX_SITEMAPS: ${{ matrix.limit }}
+          CHUNK_ID: ${{ matrix.chunk_id }}
           MAX_URLS_PER_SITEMAP: ${{ github.event.inputs.urls_per_sitemap }}
           MAX_WORKERS: ${{ github.event.inputs.max_workers }}
           REQUEST_DELAY: ${{ github.event.inputs.request_delay }}
           PROXY: ${{ secrets.PROXY || secrets.HTTPS_PROXY || '' }}
           FLARESOLVERR_URL: "http://localhost:8191/v1"
           FLARESOLVERR_TIMEOUT: "120"
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_PATH: ${{ secrets.FTP_PATH || '/scrap/' }}
+          FTP_SYNC_ITEMS: "100"
         run: |
-          python drl/dlr_scraper.py
+          python3 -c "import textwrap, sys; exec(textwrap.dedent(sys.stdin.read()))" << 'EOF'
+          import os, sys, json, subprocess
 
-      - name: Upload chunk
+          chunk_id = int(os.environ.get("CHUNK_ID", "0"))
+          manifest_path = "url_chunks/manifest.json"
+
+          site_key = "discountlivingrooms"
+          curr_url = "https://www.discountlivingrooms.com"
+          sitemap_url = "https://www.discountlivingrooms.com/sitemaps/sitemap_discount.xml"
+          chunk_file = ""
+          chunk_index = chunk_id
+          total_chunks = 1
+          url_count = 0
+
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  manifest = json.load(f)
+              item = next((m for m in manifest if m.get("chunk_id") == chunk_id), None)
+              if item:
+                  site_key = item.get("site_key", site_key)
+                  curr_url = item.get("url", curr_url)
+                  sitemap_url = item.get("sitemap_url", sitemap_url)
+                  chunk_file = item.get("chunk_file", "")
+                  chunk_index = item.get("chunk_index", chunk_index)
+                  total_chunks = item.get("total_chunks", total_chunks)
+                  url_count = item.get("url_count", 0)
+
+          print(f"Starting scraper for {site_key} (chunk {chunk_index}/{total_chunks}, global chunk_id {chunk_id}):")
+          print(f"URLS_FILE: {chunk_file} ({url_count} URLs)")
+
+          env = os.environ.copy()
+          env["CURR_URL"] = curr_url
+          env["SITE_NAME"] = site_key
+          env["SITEMAP_URL"] = sitemap_url
+          env["URLS_FILE"] = chunk_file
+          env["CHUNK_INDEX"] = str(chunk_index)
+          env["TOTAL_CHUNKS"] = str(total_chunks)
+          env["SITEMAP_OFFSET"] = str(chunk_index)
+          env["MAX_SITEMAPS"] = "1"
+
+          res = subprocess.run([sys.executable, "drl/dlr_scraper.py"], env=env)
+          print(f"Scraper finished with exit code {res.returncode}")
+          EOF
+
+      - name: Rescue remaining chunk data to FTP on exit
+        if: always()
+        env:
+          CHUNK_ID: ${{ matrix.chunk_id }}
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_PATH: ${{ secrets.FTP_PATH || '/scrap/' }}
+        run: |
+          python3 -c "import textwrap, sys; exec(textwrap.dedent(sys.stdin.read()))" << 'EOF'
+          import os, glob, sys, json
+          from datetime import datetime, timezone
+          sys.path.insert(0, ".")
+          from ftp_manager import FTPManager, normalize_competitor_name
+
+          host = os.environ.get("FTP_HOST", "").strip()
+          user = os.environ.get("FTP_USER", "").strip()
+          pass_ = os.environ.get("FTP_PASS", "").strip()
+          port = int(os.environ.get("FTP_PORT", "21") or "21")
+          base_path = os.environ.get("FTP_PATH", "/scrap/").strip()
+          chunk_id = int(os.environ.get("CHUNK_ID", "0"))
+
+          manifest_path = "url_chunks/manifest.json"
+          site_key = "discountlivingrooms"
+          comp = "DiscountLivingRooms"
+          if os.path.exists(manifest_path):
+              try:
+                  with open(manifest_path, "r", encoding="utf-8") as f:
+                      manifest = json.load(f)
+                  item = next((m for m in manifest if m.get("chunk_id") == chunk_id), None)
+                  if item:
+                      site_key = item.get("site_key", site_key)
+                      comp = item.get("competitor", comp) or normalize_competitor_name(site_key)
+              except Exception:
+                  pass
+
+          date_str = datetime.now(timezone.utc).strftime("%Y%m%d")
+
+          if not host or not user or not pass_:
+              print("No FTP configured, skipping rescue upload.")
+              sys.exit(0)
+
+          csvs = glob.glob(f"products_{site_key}_chunk_*.csv") + glob.glob("products_chunk_*.csv") + glob.glob("products_*_chunk_*.csv")
+          txts = glob.glob(f"url_list_{site_key}_chunk_*.txt") + glob.glob("url_list_chunk_*.txt") + glob.glob("url_list_*_chunk_*.txt")
+
+          target_files = [f for f in set(csvs + txts) if os.path.exists(f) and os.path.getsize(f) > 0]
+          if not target_files:
+              print("No chunk files found to rescue.")
+              sys.exit(0)
+
+          print(f"Rescuing {len(target_files)} chunk file(s) to FTP for {comp}...")
+          try:
+              ftp = FTPManager(host=host, user=user, pass_=pass_, port=port, base_dir=base_path)
+              remote_temp_dir = f"{base_path.rstrip('/')}/{comp}/{date_str}/output/temp"
+
+              for local_f in target_files:
+                  remote_f = f"{remote_temp_dir}/{os.path.basename(local_f)}"
+                  ftp.upload_file(local_f, remote_f)
+
+              ftp.disconnect()
+              print("Rescue upload step complete.")
+          except Exception as e:
+              print(f"Rescue upload failed: {e}")
+          EOF
+
+      - name: Upload chunk (even on failure)
         uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: chunk_${{ matrix.site_key }}_${{ matrix.offset }}
+          name: chunk_${{ matrix.chunk_id }}
           path: |
-            products_*.csv
-            url_list_*.txt
+            products_*_chunk_*.csv
+            products_chunk_*.csv
+            url_list_*_chunk_*.txt
+            url_list_chunk_*.txt
           if-no-files-found: warn
 
   merge:
     needs: [plan, scrape]
+    if: always() && !cancelled() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -238,18 +605,32 @@ jobs:
           pattern: chunk_*
           merge-multiple: true
 
+      - name: Download master URL lists
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: dlr_all_sitemap_urls
+          path: master_urls
+
       - name: Process each site (Merge CSV, Track URLs, Prepare FTP)
         id: process_sites
+        env:
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_PATH: ${{ secrets.FTP_PATH || '/scrap/' }}
         run: |
+          mkdir -p chunks master_urls ftp_output
           DATE=$(date +%Y%m%d)
           TIMESTAMP=$(date +%Y%m%d%H%M)
           FILE_DATE=$(date +%F_%H%M%S)
 
           echo "Listing all downloaded chunk files:"
-          find chunks -type f | sort
+          find chunks -type f | sort || true
 
-          # Detect all site keys present in chunks
-          SITE_KEYS=$(find chunks -name "products_*_chunk_*.csv" | sed -E 's|.*/products_([^_]+)_chunk_.*|\1|' | sort -u)
+          # Detect all site keys present in chunks or master_urls
+          SITE_KEYS=$( (find chunks -name "products_*_chunk_*.csv" 2>/dev/null | sed -E 's|.*/products_([^_]+)_chunk_.*|\1|'; find master_urls -name "all_urls_*.txt" 2>/dev/null | sed -E 's|.*/all_urls_(.+)\.txt|\1|') | sort -u | grep -v '^$' )
           if [ -z "$SITE_KEYS" ]; then
             SITE_KEYS="discountlivingrooms"
           fi
@@ -283,26 +664,29 @@ jobs:
             fi
 
             # 2. Merge URL list
-            SITE_URLS=$(find chunks -name "url_list_${SITE}_chunk_*.txt" 2>/dev/null)
-            if [ -z "$SITE_URLS" ]; then
-              SITE_URLS=$(find chunks -name "url_list_chunk_*.txt" 2>/dev/null)
-            fi
-
             URL_FILE="all_sitemap_urls_${SITE}.txt"
-            if [ -n "$SITE_URLS" ]; then
-              cat $SITE_URLS | sort -u > "$URL_FILE"
-              URL_COUNT=$(wc -l < "$URL_FILE" | tr -d ' ')
-              echo "✓ Unique sitemap URLs for $SITE: $URL_COUNT"
+            if [ -f "master_urls/all_urls_${SITE}.txt" ]; then
+              cp "master_urls/all_urls_${SITE}.txt" "$URL_FILE"
             else
-              touch "$URL_FILE"
+              SITE_URLS=$(find chunks -name "url_list_${SITE}_chunk_*.txt" 2>/dev/null)
+              if [ -z "$SITE_URLS" ]; then
+                SITE_URLS=$(find chunks -name "url_list_chunk_*.txt" 2>/dev/null)
+              fi
+              if [ -n "$SITE_URLS" ]; then
+                cat $SITE_URLS | sort -u > "$URL_FILE"
+              else
+                touch "$URL_FILE"
+              fi
             fi
+            URL_COUNT=$(wc -l < "$URL_FILE" | tr -d ' ')
+            echo "✓ Unique sitemap URLs for $SITE: $URL_COUNT"
 
             # 3. Determine Competitor name for FTP
             case "$SITE" in
               bedroomfurniturediscounts) COMPETITOR="Bedroomfurniturediscounts" ;;
-              diningroomsoutlet)         COMPETITOR="Diningroomsoutlet" ;;
-              tvstandsoutlet)            COMPETITOR="Tvstandsoutlet" ;;
-              *)                         COMPETITOR="Discountlivingrooms" ;;
+              diningroomsoutlet)         COMPETITOR="DiningRoomsOutlet" ;;
+              tvstandsoutlet)            COMPETITOR="TvStandsOutlet" ;;
+              *)                         COMPETITOR="DiscountLivingRooms" ;;
             esac
 
             # 4. Prepare standard FTP directory structure

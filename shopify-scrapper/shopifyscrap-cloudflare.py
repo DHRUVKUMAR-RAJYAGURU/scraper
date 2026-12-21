@@ -14,9 +14,44 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import json
 
+# Add repository root for shared imports like db_queue
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+try:
+    from db_queue import (
+        filter_pending_urls,
+        save_scraped_product,
+        get_competitor_from_url,
+        get_competitor_name_from_url,
+    )
+    HAS_DB_QUEUE = True
+except Exception:
+    HAS_DB_QUEUE = False
+    def get_competitor_from_url(url: str = "", default_name: str = None, default_id: int = None):
+        target = (url or "").lower()
+        if "franceandson" in target:
+            return "France & Son", 16169
+        elif "englishelm" in target:
+            return "English Elm", 20492
+        elif "afastores" in target:
+            return "AFA Stores", 19894
+        elif "graysonliving" in target:
+            return "Grayson Living", 20013
+        return default_name or "Shopify", default_id
+    def get_competitor_name_from_url(url: str = "", default: str = None) -> str:
+        name, _ = get_competitor_from_url(url, default_name=default)
+        return name
+
 # ================= ENV =================
 
 CURR_URL = os.getenv("CURR_URL", "").rstrip("/")
+COMPETITOR_NAME, COMPETITOR_ID = get_competitor_from_url(
+    CURR_URL,
+    default_name=os.getenv("COMPETITOR_NAME", "").strip() or None
+)
+
 SITEMAP_OFFSET = int(os.getenv("SITEMAP_OFFSET", "0"))
 MAX_SITEMAPS = int(os.getenv("MAX_SITEMAPS", "0"))
 MAX_URLS_PER_SITEMAP = int(os.getenv("MAX_URLS_PER_SITEMAP", "0"))
@@ -196,8 +231,12 @@ def fetch_json(url: str, crawl_delay=None) -> Optional[dict]:
         log(f"JSON decode error for {url}: {e}")
         return None
 
-def normalize_image(url: str) -> str:
-    return "https:" + url if url and url.startswith("//") else (url or "")
+def normalize_image(url) -> str:
+    if isinstance(url, dict):
+        url = url.get("src", "")
+    if not url or not isinstance(url, str):
+        return ""
+    return "https:" + url if url.startswith("//") else url
 
 # ================= PRODUCT PROCESSING =================
 
@@ -222,6 +261,10 @@ def is_valid_product_url(url: str) -> bool:
 
 def process_product(url: str, writer, seen: set, crawl_delay=None):
     if not is_valid_product_url(url):
+        return
+    if not url or "/products/" not in url:
+        return
+    if url in seen:
         return
         
     clean_url = url.split("?")[0].rstrip("/")
@@ -249,10 +292,36 @@ def process_product(url: str, writer, seen: set, crawl_delay=None):
     product_name = product.get("title", "")
     product_id = product.get("id", "")
     main_image = normalize_image(product.get("featured_image"))
-    product_page_url = f"{CURR_URL}{product.get('url', '')}"
+    if not main_image and product.get("images"):
+        main_image = normalize_image(product["images"][0])
+
+    p_url = product.get("url", "")
+    if p_url and p_url.startswith("http"):
+        product_page_url = p_url
+    elif p_url:
+        product_page_url = f"{CURR_URL}{p_url}"
+    else:
+        product_page_url = url
 
     variants_processed = 0
     for v in product["variants"]:
+        raw_price = v.get("price", "")
+        if raw_price is not None and raw_price != "":
+            try:
+                # In Shopify .js storefront API, price is an integer in cents (e.g. 8276 -> 82.76)
+                if isinstance(raw_price, (int, float)):
+                    price_val = f"{float(raw_price) / 100.0:.2f}"
+                else:
+                    raw_str = str(raw_price).strip()
+                    if "." in raw_str:
+                        price_val = f"{float(raw_str):.2f}"
+                    else:
+                        price_val = f"{float(raw_str) / 100.0:.2f}"
+            except Exception:
+                price_val = str(raw_price)
+        else:
+            price_val = ""
+
         row = [
             f"{product_page_url}?variant={v.get('id', '')}",  # Ref Product URL
             product_id,                         # Ref Product ID
@@ -264,7 +333,7 @@ def process_product(url: str, writer, seen: set, crawl_delay=None):
             v.get("sku", ""),                   # Ref SKU
             v.get("sku", ""),                   # Ref MPN
             v.get("barcode", ""),               # Ref GTIN
-            v.get("price", ""),                 # Ref Price
+            price_val,                          # Ref Price
             main_image,                         # Ref Main Image
             1 if v.get("available") else 0,     # Ref Quantity
             v.get("option1", ""),               # Ref Group Attr 1
@@ -275,6 +344,19 @@ def process_product(url: str, writer, seen: set, crawl_delay=None):
 
         with csv_lock:
             writer.writerow(row)
+        if HAS_DB_QUEUE:
+            try:
+                comp_name, cid = get_competitor_from_url(row[0], default_name=COMPETITOR_NAME, default_id=COMPETITOR_ID)
+                save_scraped_product(comp_name, cid, {
+                    "url": row[0], "product_id": row[1], "variant_id": row[2],
+                    "category": row[3], "category_url": row[4], "brand": row[5],
+                    "name": row[6], "sku": row[7], "mpn": row[8], "gtin": row[9],
+                    "price": row[10], "image": row[11], "quantity": row[12],
+                    "group_attr_1": row[13], "group_attr_2": row[14],
+                    "status": row[15], "date_scraped": row[16]
+                })
+            except Exception:
+                pass
         variants_processed += 1
     
     log(f"Processed {variants_processed} variants from {product_url}")
@@ -362,19 +444,20 @@ def main():
         sys.exit(1)
     
     ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
-    sitemaps = [e.text for e in index.findall(".//ns:sitemap/ns:loc", ns)]
+    sitemaps = [e.text for e in index.findall(".//ns:sitemap/ns:loc", ns) if e.text]
     
     if not sitemaps:
         # Try alternative namespace
-        sitemaps = [e.text for e in index.findall(".//sitemap/loc")]
+        sitemaps = [e.text for e in index.findall(".//sitemap/loc") if e.text]
         if not sitemaps:
             # Try without namespace as last resort
-            sitemaps = [e.text for e in index.findall(".//loc")]
+            sitemaps = [e.text for e in index.findall(".//loc") if e.text]
     
-    prod_sitemaps = [s for s in sitemaps if s and "product" in s.lower()]
-    if prod_sitemaps:
-        sitemaps = prod_sitemaps
-        log(f"Filtered to {len(sitemaps)} product sitemaps")
+    # Filter to product sitemaps if present
+    product_sitemaps = [s for s in sitemaps if "product" in s.lower()]
+    if product_sitemaps:
+        log(f"Filtering to {len(product_sitemaps)} product sitemaps (out of {len(sitemaps)} total sitemaps)")
+        sitemaps = product_sitemaps
     else:
         log(f"Total sitemaps found: {len(sitemaps)}")
     
@@ -429,13 +512,20 @@ def main():
                 continue
             
             # Extract URLs
-            urls = [e.text for e in xml.findall(".//ns:url/ns:loc", ns)]
+            urls = [e.text for e in xml.findall(".//ns:url/ns:loc", ns) if e.text]
             if not urls:
-                urls = [e.text for e in xml.findall(".//url/loc")]
+                urls = [e.text for e in xml.findall(".//url/loc") if e.text]
             if not urls:
-                urls = [e.text for e in xml.findall(".//loc")]
+                urls = [e.text for e in xml.findall(".//loc") if e.text]
+            
+            # Only keep product URLs
+            urls = [u for u in urls if u and "/products/" in u]
             
             log(f"  Found {len(urls)} URLs in sitemap")
+            if HAS_DB_QUEUE and COMPETITOR_NAME:
+                init_c = len(urls)
+                urls = filter_pending_urls(COMPETITOR_NAME, urls, competitor_id=COMPETITOR_ID)
+                log(f"  MySQL DB Queue check: {init_c - len(urls):,} URLs already completed in DB. Remaining pending: {len(urls):,}")
             all_product_urls.extend([u for u in urls if u])
             
             if MAX_URLS_PER_SITEMAP and len(urls) > MAX_URLS_PER_SITEMAP:

@@ -3,6 +3,14 @@ name: Shopify - Product Scraper
 on:
   workflow_dispatch:
     inputs:
+      scrape_mode:
+        description: "Scrape Mode: 'remaining' (only pending/unscraped URLs in DB) or 'full' (all URLs)"
+        required: true
+        default: "remaining"
+        type: choice
+        options:
+          - remaining
+          - full
       url:
         description: "Base site URL (e.g., https://www.graysonliving.com)"
         required: true
@@ -25,6 +33,12 @@ on:
 
 env:
   PYTHON_VERSION: '3.11'
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
+  SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
 
 jobs:
   plan:
@@ -56,8 +70,15 @@ jobs:
             echo "Trying: $sitemap"
             if curl -s -f -L -H "User-Agent: Mozilla/5.0" "$sitemap" | grep -q "<\?xml"; then
               echo "Found valid sitemap at: $sitemap"
-              COUNT=$(curl -s -L -H "User-Agent: Mozilla/5.0" "$sitemap" | grep -c "<loc>" || echo "0")
-              echo "total_sitemaps=$COUNT" >> $GITHUB_OUTPUT
+              PRODUCT_COUNT=$(curl -s -L -H "User-Agent: Mozilla/5.0" "$sitemap" | grep -c "sitemap_products_" || echo "0")
+              if [ "$PRODUCT_COUNT" -gt 0 ]; then
+                echo "Found $PRODUCT_COUNT product sitemaps"
+                echo "total_sitemaps=$PRODUCT_COUNT" >> $GITHUB_OUTPUT
+              else
+                COUNT=$(curl -s -L -H "User-Agent: Mozilla/5.0" "$sitemap" | grep -c "<loc>" || echo "0")
+                echo "Found $COUNT sitemaps"
+                echo "total_sitemaps=$COUNT" >> $GITHUB_OUTPUT
+              fi
               exit 0
             fi
           done
@@ -86,6 +107,12 @@ jobs:
           
           JOBS=$(( (TOTAL + PER_JOB - 1) / PER_JOB ))
           
+          # Guard against GitHub Actions 256 matrix jobs limit
+          while [ "$JOBS" -gt 250 ]; do
+            PER_JOB=$(( PER_JOB + 1 ))
+            JOBS=$(( (TOTAL + PER_JOB - 1) / PER_JOB ))
+          done
+          
           MATRIX="["
           for ((i=0;i<JOBS;i++)); do
             OFFSET=$(( i * PER_JOB ))
@@ -94,7 +121,7 @@ jobs:
           MATRIX="${MATRIX%,}]"
           
           echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
-          echo "Total: $TOTAL sitemaps, $JOBS jobs"
+          echo "Total: $TOTAL sitemaps, $JOBS jobs (sitemaps per job: $PER_JOB)"
 
   scrape:
     needs: plan
@@ -122,7 +149,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install cloudscraper curl-cffi requests lxml
+          pip install cloudscraper curl-cffi requests lxml pymysql
 
       - name: Run Cloudflare-resistant scraper
         env:
@@ -132,6 +159,12 @@ jobs:
           MAX_URLS_PER_SITEMAP: ${{ github.event.inputs.urls_per_sitemap }}
           MAX_WORKERS: ${{ github.event.inputs.max_workers }}
           REQUEST_DELAY_BASE: ${{ matrix.request_delay }}
+          MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+          MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+          MYSQL_USER: ${{ secrets.MYSQL_USER }}
+          MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+          MYSQL_DB: ${{ secrets.MYSQL_DB }}
+          SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
         run: |
           python shopify-scrapper/shopifyscrap-cloudflare.py
 
@@ -213,7 +246,12 @@ jobs:
         run: |
           DATE=$(date +%Y%m%d)
           TIMESTAMP=$(date +%Y%m%d%H%M)
-          COMPETITOR="Shopify"
+          
+          SITE_NAME=$(echo "${{ github.event.inputs.url }}" | sed -E 's|https?://||;s|www\.||;s|/.*||;s|\..*||')
+          case "$SITE_NAME" in
+            englishelm)  COMPETITOR="EnglishElm" ;;
+            *)           COMPETITOR=$(echo "$SITE_NAME" | awk '{print toupper(substr($0,1,1)) tolower(substr($0,2))}') ;;
+          esac
 
           echo "competitor=$COMPETITOR" >> $GITHUB_OUTPUT
           echo "date_str=$DATE" >> $GITHUB_OUTPUT
@@ -224,7 +262,7 @@ jobs:
 
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/input/URLList${TIMESTAMP}.csv" 2>/dev/null || true
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/output/temp/URLListForScrap${TIMESTAMP}.csv" 2>/dev/null || true
-          cp shopify_merged.csv "ftp_output/${COMPETITOR}/${DATE}/output/FinalScrappedData${TIMESTAMP}.csv" 2>/dev/null || true
+          cp products_full.csv "ftp_output/${COMPETITOR}/${DATE}/output/FinalScrappedData${TIMESTAMP}.csv" 2>/dev/null || cp shopify_merged.csv "ftp_output/${COMPETITOR}/${DATE}/output/FinalScrappedData${TIMESTAMP}.csv" 2>/dev/null || true
 
           echo "FTP structure:"
           find ftp_output -type f | sort

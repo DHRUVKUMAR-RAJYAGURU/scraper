@@ -10,6 +10,8 @@ import re
 import json
 import html
 import ast
+import shutil
+import signal
 import urllib3
 from typing import Optional, List, Dict, Any, Tuple
 from bs4 import BeautifulSoup
@@ -18,6 +20,45 @@ from xml.etree import ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse, urljoin
+
+# Add repository root for shared imports like ftp_manager
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+try:
+    from ftp_manager import FTPManager, normalize_competitor_name
+    HAS_FTP_MANAGER = True
+except Exception:
+    HAS_FTP_MANAGER = False
+
+try:
+    from db_queue import (
+        filter_pending_urls,
+        save_scraped_product,
+        get_competitor_name_from_url,
+        get_competitor_from_url,
+    )
+    HAS_DB_QUEUE = True
+except Exception:
+    HAS_DB_QUEUE = False
+    def get_competitor_name_from_url(url: str = "", default: str = None) -> str:
+        target = (url or "").lower()
+        if "bedroomfurniture" in target:
+            return "Bedroom Furniture Discounts"
+        elif "diningrooms" in target:
+            return "Dining Rooms Outlet"
+        elif "tvstands" in target:
+            return "TV Stands Outlet"
+        return default or "Discount Living Rooms"
+    def get_competitor_from_url(url: str = "", default_name: str = None, default_id: int = None):
+        return get_competitor_name_from_url(url, default_name), default_id
 
 # ================= BYPASS MODULES =================
 
@@ -46,6 +87,10 @@ API_BASE_URL = os.getenv("API_BASE_URL", "https://www.overstock.com/api/product"
 SITEMAP_URL = os.getenv("SITEMAP_URL", "").strip()
 SITEMAP_OFFSET = int(os.getenv("SITEMAP_OFFSET", "0"))
 MAX_SITEMAPS = int(os.getenv("MAX_SITEMAPS", "0"))
+CHUNK_INDEX = int(os.getenv("CHUNK_INDEX", str(SITEMAP_OFFSET)))
+TOTAL_CHUNKS = int(os.getenv("TOTAL_CHUNKS", "0"))
+URLS_FILE = os.getenv("URLS_FILE", "").strip()
+COLLECT_URLS_ONLY = os.getenv("COLLECT_URLS_ONLY", "").strip().lower() in ("1", "true", "yes")
 MAX_URLS_PER_SITEMAP = int(os.getenv("MAX_URLS_PER_SITEMAP", "0"))
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.0"))
@@ -53,12 +98,27 @@ PROXY_ENV = os.getenv("PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PR
 FLARESOLVERR_URL = os.getenv("FLARESOLVERR_URL", "").rstrip("/")
 FLARESOLVERR_TIMEOUT = int(os.getenv("FLARESOLVERR_TIMEOUT", "120"))
 
+# FTP Configuration for periodic data streaming
+FTP_HOST = os.getenv("FTP_HOST", "").strip()
+FTP_PORT = int(os.getenv("FTP_PORT", "21"))
+FTP_USER = os.getenv("FTP_USER", "").strip()
+FTP_PASS = os.getenv("FTP_PASS", "").strip()
+FTP_PATH = os.getenv("FTP_PATH", "/scrap/").strip()
+FTP_SYNC_ITEMS = int(os.getenv("FTP_SYNC_ITEMS", "100"))      # Upload to FTP strictly per 100 items
+
 # Known sitemaps for the 4 sister domains
 SITE_SITEMAPS = {
     "discountlivingrooms.com": "https://www.discountlivingrooms.com/sitemaps/sitemap_discount.xml",
-    "bedroomfurniturediscounts.com": "https://www.bedroomfurniturediscounts.com/sitemaps/sitemap_bedroom.xml",
-    "diningroomsoutlet.com": "https://www.diningroomsoutlet.com/sitemaps/sitemap_dining.xml",
+    "bedroomfurniturediscounts.com": "https://www.bedroomfurniturediscounts.com/sitemaps/sitemap.xml",
+    "diningroomsoutlet.com": "https://www.diningroomsoutlet.com/sitemaps/sitemap_diningrooms.xml",
     "tvstandsoutlet.com": "https://www.tvstandsoutlet.com/sitemaps/sitemap_tvstands.xml",
+}
+
+SITE_COMPETITORS = {
+    "discountlivingrooms": "Discount Living Rooms",
+    "bedroomfurniturediscounts": "Bedroom Furniture Discounts",
+    "diningroomsoutlet": "Dining Rooms Outlet",
+    "tvstandsoutlet": "TV Stands Outlet",
 }
 
 SITE_NAME = os.getenv("SITE_NAME", "").strip().lower()
@@ -66,8 +126,19 @@ if not SITE_NAME:
     parsed_netloc = urlparse(CURR_URL).netloc.replace("www.", "").split(".")[0]
     SITE_NAME = parsed_netloc or "discountlivingrooms"
 
-OUTPUT_CSV = f"products_{SITE_NAME}_chunk_{SITEMAP_OFFSET}.csv"
+COMPETITOR_NAME = os.getenv("COMPETITOR_NAME", "").strip() or get_competitor_name_from_url(
+    CURR_URL,
+    default=SITE_COMPETITORS.get(SITE_NAME, "Discount Living Rooms")
+)
+DATE_DIR = datetime.now(timezone.utc).strftime("%Y%m%d")
+REMOTE_TEMP_DIR = f"{FTP_PATH.rstrip('/')}/{COMPETITOR_NAME}/{DATE_DIR}/output/temp"
+
+OUTPUT_CSV = f"products_{SITE_NAME}_chunk_{CHUNK_INDEX}.csv"
+URL_LIST_FILE = f"url_list_{SITE_NAME}_chunk_{CHUNK_INDEX}.txt"
+REMOTE_TEMP_CSV = f"{REMOTE_TEMP_DIR}/{OUTPUT_CSV}"
+REMOTE_TEMP_URLS = f"{REMOTE_TEMP_DIR}/{URL_LIST_FILE}"
 SCRAPED_DATE = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+MASTER_URLS_FILE = os.getenv("MASTER_URLS_FILE", f"all_urls_{SITE_NAME}.txt").strip()
 
 # ================= LOGGER =================
 
@@ -76,12 +147,120 @@ def log(msg: str, level: str = "INFO"):
     sys.stderr.write(f"[{timestamp}] [{level}] {msg}\n")
     sys.stderr.flush()
 
+# ================= PERIODIC FTP UPLOADER =================
+
+csv_file_handle = None
+uploader: Optional['PeriodicFTPUploader'] = None
+
+class PeriodicFTPUploader:
+    """Streams data to FTP every N records and flushes on interruption/failure."""
+    def __init__(self, local_csv: str, remote_csv: str, local_urls: str = "", remote_urls: str = "", sync_items: int = 100):
+        self.local_csv = local_csv
+        self.remote_csv = remote_csv
+        self.local_urls = local_urls
+        self.remote_urls = remote_urls
+        self.sync_items = sync_items
+        self.last_sync_count = 0
+        self.lock = threading.Lock()
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ftp_sync")
+        self.is_uploading = False
+        self.ftp_enabled = bool(HAS_FTP_MANAGER and FTP_HOST and FTP_USER and FTP_PASS)
+        if self.ftp_enabled:
+            log(f"[FTP-STREAM] Streaming enabled -> {self.remote_csv} (every {self.sync_items} records)")
+        else:
+            log("[FTP-STREAM] FTP credentials not supplied; periodic streaming disabled.")
+
+    def on_item_scraped(self, current_count: int, file_handle=None, force: bool = False):
+        if file_handle:
+            try:
+                file_handle.flush()
+                os.fsync(file_handle.fileno())
+            except Exception:
+                pass
+
+        if not self.ftp_enabled:
+            return
+
+        items_diff = current_count - self.last_sync_count
+        if force or (items_diff >= self.sync_items):
+            self.trigger_sync(current_count)
+
+    def trigger_sync(self, current_count: int = 0):
+        if not self.ftp_enabled:
+            return
+        with self.lock:
+            if self.is_uploading:
+                return
+            self.is_uploading = True
+            if current_count:
+                self.last_sync_count = current_count
+
+        self.executor.submit(self._run_upload)
+
+    def _run_upload(self):
+        try:
+            temp_snapshot = f"{self.local_csv}.upload_snap"
+            if os.path.exists(self.local_csv) and os.path.getsize(self.local_csv) > 0:
+                shutil.copyfile(self.local_csv, temp_snapshot)
+                ftp = FTPManager(FTP_HOST, FTP_USER, FTP_PASS, FTP_PORT, FTP_PATH)
+                try:
+                    ftp.connect()
+                    ftp.upload_file(temp_snapshot, self.remote_csv)
+                    if self.local_urls and os.path.exists(self.local_urls) and self.remote_urls:
+                        ftp.upload_file(self.local_urls, self.remote_urls)
+                    log(f"[FTP-STREAM] Periodic sync uploaded to {self.remote_csv}", "INFO")
+                finally:
+                    ftp.disconnect()
+                if os.path.exists(temp_snapshot):
+                    os.remove(temp_snapshot)
+        except Exception as e:
+            log(f"[FTP-STREAM] Warning during periodic upload: {e}", "WARNING")
+        finally:
+            with self.lock:
+                self.is_uploading = False
+
+    def shutdown(self, current_count: int = 0, file_handle=None):
+        if file_handle:
+            try:
+                file_handle.flush()
+                os.fsync(file_handle.fileno())
+            except Exception:
+                pass
+        self.executor.shutdown(wait=True)
+        if self.ftp_enabled and os.path.exists(self.local_csv) and os.path.getsize(self.local_csv) > 0:
+            log(f"[FTP-STREAM] Performing final flush of remaining data to {self.remote_csv}...", "INFO")
+            try:
+                ftp = FTPManager(FTP_HOST, FTP_USER, FTP_PASS, FTP_PORT, FTP_PATH)
+                try:
+                    ftp.connect()
+                    ftp.upload_file(self.local_csv, self.remote_csv)
+                    if self.local_urls and os.path.exists(self.local_urls) and self.remote_urls:
+                        ftp.upload_file(self.local_urls, self.remote_urls)
+                    log(f"[FTP-STREAM] Final flush successfully uploaded to {self.remote_csv}", "INFO")
+                finally:
+                    ftp.disconnect()
+            except Exception as e:
+                log(f"[FTP-STREAM] Error during final flush: {e}", "ERROR")
+
+def handle_interrupt(signum, frame):
+    log(f"Process received signal {signum}. Flushing remaining data to FTP...", "WARNING")
+    if uploader:
+        uploader.shutdown(file_handle=csv_file_handle)
+    sys.exit(128 + signum)
+
+try:
+    signal.signal(signal.SIGTERM, handle_interrupt)
+    signal.signal(signal.SIGINT, handle_interrupt)
+except Exception:
+    pass
+
 # ================= BYPASS & HTTP SESSION =================
 
 class BypassSession:
     """Multi-tiered HTTP client designed to handle Cloudflare and WAF protections."""
     def __init__(self):
         self.proxy = PROXY_ENV
+        self.flaresolverr_lock = threading.Lock()
         self.flaresolverr_session_id = None
         self.clearance_cookies = {}
         self.proxy_manager = None
@@ -176,116 +355,86 @@ class BypassSession:
     def _fetch_flaresolverr(self, url: str, timeout: int = 120) -> Optional[str]:
         if not FLARESOLVERR_URL:
             return None
-        endpoint = f"{FLARESOLVERR_URL}/v1" if not FLARESOLVERR_URL.endswith("/v1") else FLARESOLVERR_URL
 
-        # Ensure session exists
-        if not self.flaresolverr_session_id:
-            self._init_flaresolverr_session()
+        with self.flaresolverr_lock:
+            # Check if clearance cookies were refreshed by another thread while waiting for lock
+            if self.clearance_cookies.get("cf_clearance") and HAS_CURL_CFFI:
+                try:
+                    resp = cc_requests.get(
+                        url,
+                        headers=dict(self.browser_headers),
+                        cookies=self.clearance_cookies,
+                        impersonate="chrome124",
+                        proxies=self._get_proxies_dict(),
+                        timeout=20,
+                        verify=False
+                    )
+                    if resp.status_code == 200 and not self._is_challenge(resp.text):
+                        return resp.text
+                except Exception:
+                    pass
 
-        for attempt in range(2):
-            try:
-                log(f"Requesting {url} via FlareSolverr (timeout={timeout}s, attempt={attempt+1})...", "DEBUG")
-                payload = {
-                    "cmd": "request.get",
-                    "url": url,
-                    "maxTimeout": timeout * 1000,
-                }
-                if self.flaresolverr_session_id:
-                    payload["session"] = self.flaresolverr_session_id
-                if self.proxy:
-                    payload["proxy"] = {"url": self.proxy}
+            endpoint = f"{FLARESOLVERR_URL}/v1" if not FLARESOLVERR_URL.endswith("/v1") else FLARESOLVERR_URL
 
-                res = requests.post(endpoint, json=payload, timeout=timeout + 20)
-                if res.status_code == 200:
-                    data = res.json()
-                    if data.get("status") == "ok":
-                        solution = data.get("solution", {})
-                        resp_text = solution.get("response", "")
+            # Ensure session exists
+            if not self.flaresolverr_session_id:
+                self._init_flaresolverr_session()
 
-                        # Save cookies and userAgent for direct fast requests
-                        cookies = solution.get("cookies", [])
-                        for cookie in cookies:
-                            c_name = cookie.get("name")
-                            c_val = cookie.get("value")
-                            if c_name and c_val:
-                                self.clearance_cookies[c_name] = c_val
-                                self.session.cookies.set(c_name, c_val, domain=cookie.get("domain", ""))
+            for attempt in range(2):
+                try:
+                    log(f"Requesting {url} via FlareSolverr (timeout={timeout}s, attempt={attempt+1})...", "DEBUG")
+                    payload = {
+                        "cmd": "request.get",
+                        "url": url,
+                        "maxTimeout": timeout * 1000,
+                    }
+                    if self.flaresolverr_session_id:
+                        payload["session"] = self.flaresolverr_session_id
+                    if self.proxy:
+                        payload["proxy"] = {"url": self.proxy}
 
-                        user_agent = solution.get("userAgent")
-                        if user_agent:
-                            self.browser_headers["User-Agent"] = user_agent
-                            self.session.headers["User-Agent"] = user_agent
+                    res = requests.post(endpoint, json=payload, timeout=timeout + 20)
+                    if res.status_code == 200:
+                        data = res.json()
+                        if data.get("status") == "ok":
+                            solution = data.get("solution", {})
+                            resp_text = solution.get("response", "")
 
-                        if solution.get("status") == 200 and not self._is_challenge(resp_text):
-                            log(f"Success fetching {url} via FlareSolverr", "DEBUG")
-                            return resp_text
+                            # Save cookies and userAgent for direct fast requests
+                            cookies = solution.get("cookies", [])
+                            for cookie in cookies:
+                                c_name = cookie.get("name")
+                                c_val = cookie.get("value")
+                                if c_name and c_val:
+                                    self.clearance_cookies[c_name] = c_val
+                                    self.session.cookies.set(c_name, c_val, domain=cookie.get("domain", ""))
+
+                            user_agent = solution.get("userAgent")
+                            if user_agent:
+                                self.browser_headers["User-Agent"] = user_agent
+                                self.session.headers["User-Agent"] = user_agent
+
+                            if solution.get("status") == 200 and not self._is_challenge(resp_text):
+                                log(f"Success fetching {url} via FlareSolverr", "DEBUG")
+                                return resp_text
+                            else:
+                                log(f"FlareSolverr returned status {solution.get('status')} or challenge page", "WARNING")
                         else:
-                            log(f"FlareSolverr returned status {solution.get('status')} or challenge page", "WARNING")
-                    else:
-                        log(f"FlareSolverr message: {data.get('message')}", "WARNING")
-                        self.flaresolverr_session_id = None
-            except Exception as e:
-                log(f"FlareSolverr attempt {attempt+1} error for {url}: {e}", "WARNING")
-                self.flaresolverr_session_id = None
+                            log(f"FlareSolverr message: {data.get('message')}", "WARNING")
+                            self.flaresolverr_session_id = None
+                except Exception as e:
+                    log(f"FlareSolverr attempt {attempt+1} error for {url}: {e}", "WARNING")
+                    self.flaresolverr_session_id = None
 
-            time.sleep(3)
+                time.sleep(3)
 
-        return None
+            return None
 
     def fetch(self, url: str, is_json: bool = False, max_retries: int = 3, timeout: int = 25) -> Optional[str]:
         if not url or not isinstance(url, str) or not url.startswith("http"):
             return None
 
-        # If we have clearance cookies from FlareSolverr, first try fast direct requests
-        if self.clearance_cookies.get("cf_clearance"):
-            proxies = self._get_proxies_dict()
-            headers = dict(self.browser_headers)
-            if is_json:
-                headers.update({
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Referer": f"{CURR_URL}/",
-                })
-
-            # Fast Strategy 1: curl_cffi with clearance cookies & Chrome TLS impersonation
-            if HAS_CURL_CFFI:
-                try:
-                    resp = cc_requests.get(
-                        url,
-                        headers=headers,
-                        cookies=self.clearance_cookies,
-                        impersonate="chrome124",
-                        proxies=proxies,
-                        timeout=20,
-                        verify=False
-                    )
-                    if resp.status_code == 200 and not self._is_challenge(resp.text):
-                        log(f"Fast curl_cffi request succeeded for {url} using cf_clearance", "DEBUG")
-                        return resp.text
-                    elif resp.status_code in [403, 503] or self._is_challenge(resp.text):
-                        log(f"cf_clearance cookie expired/blocked (status {resp.status_code}), refreshing via FlareSolverr...", "WARNING")
-                        self.clearance_cookies.pop("cf_clearance", None)
-                except Exception as e:
-                    log(f"Fast curl_cffi request failed: {e}", "DEBUG")
-
-            # Fast Strategy 2: requests.Session with clearance cookies
-            try:
-                resp = self.session.get(url, headers=headers, proxies=proxies, timeout=15, verify=False)
-                if resp.status_code == 200 and not self._is_challenge(resp.text):
-                    log(f"Fast direct session request succeeded for {url} using cf_clearance", "DEBUG")
-                    return resp.text
-                elif resp.status_code in [403, 503] or self._is_challenge(resp.text):
-                    self.clearance_cookies.pop("cf_clearance", None)
-            except Exception as e:
-                log(f"Fast direct session request failed: {e}", "DEBUG")
-
-        # If FlareSolverr is configured, use it with generous timeout (e.g. 90-120s for sitemaps)
-        if FLARESOLVERR_URL:
-            fs_timeout = max(timeout, FLARESOLVERR_TIMEOUT)
-            content = self._fetch_flaresolverr(url, timeout=fs_timeout)
-            if content:
-                return content
-
+        proxies = self._get_proxies_dict()
         headers = dict(self.browser_headers)
         if is_json:
             headers.update({
@@ -296,6 +445,46 @@ class BypassSession:
                 "Sec-Fetch-Mode": "cors",
                 "Sec-Fetch-Site": "same-origin",
             })
+
+        # Fast Strategy 1: If we have clearance cookies from FlareSolverr, try direct requests.Session first
+        if self.clearance_cookies.get("cf_clearance"):
+            try:
+                resp = self.session.get(url, headers=headers, proxies=proxies, timeout=15, verify=False)
+                if resp.status_code == 200 and not self._is_challenge(resp.text):
+                    log(f"Fast direct session request succeeded for {url} using cf_clearance", "DEBUG")
+                    return resp.text
+            except Exception as e:
+                log(f"Direct session request error with cf_clearance: {e}", "DEBUG")
+
+        # Fast Strategy 2: Direct curl_cffi with Chrome TLS impersonation
+        if HAS_CURL_CFFI:
+            for imp in ["chrome124", "chrome120"]:
+                try:
+                    resp = cc_requests.get(
+                        url,
+                        headers=headers,
+                        cookies=self.clearance_cookies,
+                        impersonate=imp,
+                        proxies=proxies,
+                        timeout=timeout,
+                        verify=False,
+                        allow_redirects=True
+                    )
+                    if resp.status_code == 200 and not self._is_challenge(resp.text):
+                        log(f"Fast direct curl_cffi ({imp}) request succeeded for {url}", "DEBUG")
+                        return resp.text
+                    elif resp.status_code in [403, 503] or self._is_challenge(resp.text):
+                        log(f"curl_cffi ({imp}) challenged/blocked on {url}", "DEBUG")
+                        break
+                except Exception as e:
+                    log(f"curl_cffi ({imp}) error for {url}: {e}", "DEBUG")
+
+        # Fallback Strategy: If FlareSolverr is configured and direct request was blocked or failed
+        if FLARESOLVERR_URL:
+            fs_timeout = max(timeout, FLARESOLVERR_TIMEOUT)
+            content = self._fetch_flaresolverr(url, timeout=fs_timeout)
+            if content:
+                return content
 
         for attempt in range(max_retries):
             proxies = self._get_proxies_dict()
@@ -386,9 +575,10 @@ def get_sitemap_url() -> Optional[str]:
         f"{CURR_URL}/sitemaps/sitemap_discount.xml",
         f"{CURR_URL}/sitemaps/sitemap_{domain_part}.xml",
         f"{CURR_URL}/sitemaps/sitemap_tvstands.xml",
+        f"{CURR_URL}/sitemaps/sitemap_diningrooms.xml",
+        f"{CURR_URL}/sitemaps/sitemap.xml",
         f"{CURR_URL}/sitemaps/sitemap_dining.xml",
         f"{CURR_URL}/sitemaps/sitemap_bedroom.xml",
-        f"{CURR_URL}/sitemaps/sitemap.xml",
         f"{CURR_URL}/sitemap.xml",
         f"{CURR_URL}/sitemap_index.xml",
         f"{CURR_URL}/sitemap/sitemap.xml",
@@ -532,17 +722,99 @@ def fetch_json(url: str) -> Optional[dict]:
 
 # ================= SITEMAP PROCESSING =================
 
-def load_xml(url: str) -> Optional[ET.Element]:
-    """Load XML sitemap with appropriate anti-bot headers and retry logic"""
+def _is_likely_sitemap_xml(text: Optional[str]) -> bool:
+    """Check if the response text contains recognizable sitemap or XML indicators."""
+    if not text or not isinstance(text, str):
+        return False
+    lower = text.lower()
+    return any(marker in lower for marker in [
+        "<loc", "&lt;loc",
+        "<sitemap", "&lt;sitemap",
+        "<urlset", "&lt;urlset",
+        "<sitemapindex", "&lt;sitemapindex",
+        "webkit-xml-viewer",
+        ".xml",
+        "<?xml", "&lt;?xml",
+        "<url", "&lt;url",
+    ])
+
+def load_xml(url: str, max_retries: int = 3) -> Optional[ET.Element]:
+    """Load XML sitemap with fast direct curl_cffi first, FlareSolverr fallback, and regex parsing"""
     if not url or not isinstance(url, str):
         log(f"Invalid sitemap URL passed to load_xml: {url}", "ERROR")
         return None
 
-    data = bypass_session.fetch(url, is_json=False, timeout=FLARESOLVERR_TIMEOUT)
+    candidate_urls = [url]
+    if "://www." in url:
+        candidate_urls.append(url.replace("://www.", "://"))
+    elif "://" in url:
+        candidate_urls.append(url.replace("://", "://www."))
+
+    data = None
+    for target_url in candidate_urls:
+        for attempt in range(max_retries):
+            # Step 1: Direct curl_cffi attempt
+            if HAS_CURL_CFFI:
+                try:
+                    resp = cc_requests.get(
+                        target_url,
+                        headers=dict(bypass_session.browser_headers),
+                        cookies=bypass_session.clearance_cookies,
+                        impersonate="chrome124",
+                        proxies=bypass_session._get_proxies_dict(),
+                        timeout=30,
+                        verify=False,
+                        allow_redirects=True
+                    )
+                    if resp.status_code == 200 and not bypass_session._is_challenge(resp.text) and _is_likely_sitemap_xml(resp.text):
+                        log(f"Direct curl_cffi successfully loaded XML from {target_url} ({len(resp.text):,} bytes)", "DEBUG")
+                        data = resp.text
+                        url = target_url
+                        break
+                except Exception as e:
+                    log(f"Direct curl_cffi error for {target_url}: {e}", "DEBUG")
+
+            # Step 2: Use bypass_session.fetch (invoking FlareSolverr if direct request was challenged)
+            if not data:
+                data = bypass_session.fetch(target_url, is_json=False, timeout=FLARESOLVERR_TIMEOUT)
+
+            # Step 3: If FlareSolverr obtained cf_clearance, retry raw XML download via curl_cffi
+            if (not data or not _is_likely_sitemap_xml(data)) and bypass_session.clearance_cookies.get("cf_clearance") and HAS_CURL_CFFI:
+                try:
+                    resp = cc_requests.get(
+                        target_url,
+                        headers=dict(bypass_session.browser_headers),
+                        cookies=bypass_session.clearance_cookies,
+                        impersonate="chrome124",
+                        proxies=bypass_session._get_proxies_dict(),
+                        timeout=30,
+                        verify=False,
+                        allow_redirects=True
+                    )
+                    if resp.status_code == 200 and not bypass_session._is_challenge(resp.text) and _is_likely_sitemap_xml(resp.text):
+                        log(f"curl_cffi with fresh cf_clearance loaded XML from {target_url} ({len(resp.text):,} bytes)", "DEBUG")
+                        data = resp.text
+                        url = target_url
+                        break
+                except Exception:
+                    pass
+
+            if _is_likely_sitemap_xml(data):
+                url = target_url
+                break
+
+            log(f"Sitemap data from {target_url} missing XML content, retrying...", "WARNING")
+            bypass_session.flaresolverr_session_id = None
+            time.sleep(2 * (attempt + 1))
+
+        if _is_likely_sitemap_xml(data):
+            break
+
     if not data:
         log(f"Failed to load XML from {url}", "ERROR")
         return None
-        
+
+    raw_data = data
     try:
         # Check if Chrome wrapped XML in an HTML viewer (common with FlareSolverr)
         if '<div id="webkit-xml-viewer-source-xml"' in data:
@@ -558,27 +830,57 @@ def load_xml(url: str) -> Optional[ET.Element]:
         if "&lt;" in data and "&gt;" in data:
             data = html.unescape(data)
 
-        # Clean XML declaration if needed
-        if "<?xml" not in data[:100] and not data.strip().startswith("<"):
-            data = '<?xml version="1.0" encoding="UTF-8"?>\n' + data
+        # Remove default XML namespace to make queries simple and direct
+        data_clean = re.sub(r'\sxmlns="[^"]+"', '', data, count=1)
 
-        return ET.fromstring(data)
-    except ET.ParseError as e:
+        # Trim any HTML envelope before XML root
+        start_idx = data_clean.find("<?xml")
+        if start_idx == -1:
+            start_idx = data_clean.find("<sitemapindex")
+        if start_idx == -1:
+            start_idx = data_clean.find("<urlset")
+        if start_idx != -1:
+            data_clean = data_clean[start_idx:]
+
+        # Trim any trailing content after root closing tag
+        for close_tag in ["</sitemapindex>", "</urlset>"]:
+            end_idx = data_clean.rfind(close_tag)
+            if end_idx != -1:
+                data_clean = data_clean[:end_idx + len(close_tag)]
+                break
+
+        # Clean XML declaration if needed
+        if "<?xml" not in data_clean[:100] and not data_clean.strip().startswith("<"):
+            data_clean = '<?xml version="1.0" encoding="UTF-8"?>\n' + data_clean
+
+        try:
+            import lxml.etree as letree
+            return letree.fromstring(data_clean.encode('utf-8'))
+        except Exception:
+            return ET.fromstring(data_clean)
+
+    except Exception as e:
         log(f"XML parsing failed for {url}: {e}, attempting regex extraction", "WARNING")
         # Try to extract URLs with regex
         try:
-            root = ET.Element("urlset")
-            clean_text = html.unescape(data)
+            clean_text = html.unescape(raw_data)
             urls = re.findall(r'<loc[^>]*>\s*(https?://[^<\s]+)\s*</loc>', clean_text, re.IGNORECASE)
             if not urls:
-                # Fallback: find any valid http URLs ending with .xml or .html
-                urls = re.findall(r'https?://[^\s<"\'\\]+\.(?:xml|html)', clean_text)
+                urls = re.findall(r'href=["\'](https?://[^"\'\s]+\.xml)["\']', clean_text, re.IGNORECASE)
+            if not urls:
+                urls = re.findall(r'https?://[^\s<"\'\\]+sitemap[^\s<"\'\\]*\.xml', clean_text, re.IGNORECASE)
+            if not urls:
+                urls = re.findall(r'https?://[^\s<"\'\\]+\.(?:xml|html)', clean_text, re.IGNORECASE)
             if not urls:
                 log("Regex extraction found no valid URLs in sitemap data", "ERROR")
                 return None
+
+            urls = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
+            is_index = any(".xml" in u.lower() for u in urls)
+            root = ET.Element("sitemapindex" if is_index else "urlset")
             for url_text in urls:
-                url_elem = ET.SubElement(root, "url")
-                loc_elem = ET.SubElement(url_elem, "loc")
+                sub_elem = ET.SubElement(root, "sitemap" if is_index else "url")
+                loc_elem = ET.SubElement(sub_elem, "loc")
                 loc_elem.text = url_text.strip()
             log(f"Regex extraction successfully found {len(urls)} URLs in {url}")
             return root
@@ -657,6 +959,15 @@ def extract_product_data(product_data: dict) -> dict:
         if not sku and isinstance(product_data.get('product'), dict):
             sku = str(product_data['product'].get('sku', '')).strip()
 
+        # Resolve ROOM / HOST if present in SKU
+        if 'ROOM' in sku.upper() or 'HOST' in sku.upper():
+            for ec_item in ecommerce_items:
+                if isinstance(ec_item, dict):
+                    cand = str(ec_item.get('item_sku') or ec_item.get('sku') or '').strip()
+                    if cand and 'ROOM' not in cand.upper() and 'HOST' not in cand.upper():
+                        sku = cand
+                        break
+
         # ---------- Brand & Quantity ----------
         brand = ''
         quantity = 0
@@ -708,6 +1019,9 @@ def extract_product_data(product_data: dict) -> dict:
                                 break
         except Exception as e:
             log(f"Error setting mpn or category : {e}", "DEBUG")
+
+        if ('ROOM' in sku.upper() or 'HOST' in sku.upper()) and mpn and 'ROOM' not in mpn.upper() and 'HOST' not in mpn.upper():
+            sku = mpn
 
         # ---------- Category from Ecommerce items ----------
         if ecommerce_items and isinstance(ecommerce_items[0], dict) and not category:
@@ -873,8 +1187,27 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
         
         with csv_lock:
             writer.writerow(row)
+            stats['products_fetched'] += 1
+            if uploader:
+                uploader.on_item_scraped(stats['products_fetched'], file_handle=csv_file_handle)
+
+        if HAS_DB_QUEUE:
+            try:
+                comp = get_competitor_name_from_url(product_url, default=COMPETITOR_NAME)
+                save_scraped_product(comp, None, {
+                    "url": product_url,
+                    "product_id": product_info.get("product_id"),
+                    "name": product_info.get("name"),
+                    "sku": product_info.get("sku"),
+                    "brand": product_info.get("brand"),
+                    "category": product_info.get("category"),
+                    "price": product_info.get("price"),
+                    "image": product_info.get("main_image"),
+                    "status": product_info.get("status")
+                })
+            except Exception as _dbe:
+                log(f"DB save warning: {_dbe}", "DEBUG")
         
-        stats['products_fetched'] += 1
         log(f"Fetched product {product_info['product_id']}: {product_info['name'][:50]}...", "INFO")
         
     except Exception as e:
@@ -885,19 +1218,139 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
     time.sleep(REQUEST_DELAY)
     stats['urls_processed'] += 1
 
+def collect_all_sitemap_urls(sitemap: Optional[str] = None, output_file: Optional[str] = None) -> List[str]:
+    """
+    Check all sitemaps, extract product counts per sitemap, log a breakdown,
+    and persist the complete list of unique product URLs to output_file.
+    """
+    if not sitemap:
+        sitemap = get_sitemap_url()
+
+    log("=" * 60)
+    log(f"DLR / {COMPETITOR_NAME} SITEMAP PRODUCT DISCOVERY & INVENTORY")
+    log(f"Base URL: {CURR_URL}")
+    log(f"Sitemap Index: {sitemap}")
+    log(f"FlareSolverr: {FLARESOLVERR_URL or 'None'}")
+    log("=" * 60)
+
+    if not sitemap:
+        log(f"ERROR: Could not locate a valid sitemap for {CURR_URL}.", "ERROR")
+        sys.exit(1)
+
+    index = load_xml(sitemap)
+    if index is None:
+        log("Failed to load sitemap index", "ERROR")
+        sys.exit(1)
+
+    ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    child_sitemaps = []
+
+    for path in [".//ns:sitemap/ns:loc", ".//sitemap/loc", ".//loc"]:
+        elements = index.findall(path, ns) if "ns:" in path else index.findall(path)
+        if elements:
+            child_sitemaps = [e.text.strip() for e in elements if e.text and "product" in e.text.lower()]
+            if child_sitemaps:
+                break
+
+    if not child_sitemaps:
+        url_elements = index.findall(".//ns:url/ns:loc", ns) if index.find(".//ns:url", ns) is not None else index.findall(".//url/loc")
+        if url_elements:
+            child_sitemaps = [sitemap]
+        else:
+            all_locs = [e.text.strip() for e in index.findall(".//loc") if e.text]
+            child_sitemaps = all_locs if all_locs else [sitemap]
+
+    child_sitemaps = list(dict.fromkeys(child_sitemaps))
+    log(f"Discovered {len(child_sitemaps)} child sitemaps in index.")
+
+    sitemap_counts: Dict[str, int] = {}
+    all_urls: List[str] = []
+    lock = threading.Lock()
+
+    def process_child_sitemap(sm_url: str):
+        xml = load_xml(sm_url)
+        if not xml:
+            log(f"Failed to load child sitemap: {sm_url}", "WARNING")
+            with lock:
+                sitemap_counts[sm_url] = 0
+            return
+
+        urls = []
+        for path in [".//ns:url/ns:loc", ".//url/loc", ".//loc"]:
+            elements = xml.findall(path, ns) if "ns:" in path else xml.findall(path)
+            if elements:
+                urls = [
+                    e.text.strip()
+                    for e in elements
+                    if e.text
+                    and not any(ext in e.text.lower() for ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.pdf', '.css', '.js'])
+                    and '.html' in e.text.lower()
+                ]
+                if urls:
+                    break
+
+        with lock:
+            sitemap_counts[sm_url] = len(urls)
+            all_urls.extend(urls)
+
+    fetch_workers = min(10, max(2, len(child_sitemaps)))
+    log(f"Checking {len(child_sitemaps)} child sitemaps with {fetch_workers} workers...")
+    with ThreadPoolExecutor(max_workers=fetch_workers) as executor:
+        futures = [executor.submit(process_child_sitemap, sm) for sm in child_sitemaps]
+        for f in as_completed(futures):
+            try:
+                f.result()
+            except Exception as ex:
+                log(f"Error processing child sitemap: {ex}", "ERROR")
+
+    unique_urls = list(dict.fromkeys(all_urls))
+
+    log("=" * 60)
+    log(f"{COMPETITOR_NAME} SITEMAP INVENTORY & PRODUCT COUNT SUMMARY")
+    log("=" * 60)
+    for idx, sm_url in enumerate(child_sitemaps, start=1):
+        count = sitemap_counts.get(sm_url, 0)
+        log(f"[{idx:02d}/{len(child_sitemaps):02d}] {sm_url} -> {count:,} product URLs")
+    log("-" * 60)
+    log(f"Total Sitemaps Checked: {len(child_sitemaps)}")
+    log(f"Total Discovered URLs: {len(all_urls):,}")
+    log(f"Total Unique Product URLs: {len(unique_urls):,}")
+    log("=" * 60)
+
+    target_file = output_file or MASTER_URLS_FILE
+    with open(target_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(unique_urls))
+    log(f"Saved {len(unique_urls):,} unique product URLs to {target_file}")
+
+    if HAS_DB_QUEUE and unique_urls:
+        try:
+            log(f"Registering {len(unique_urls):,} sitemap URLs into MySQL competitor_urls table...")
+            filter_pending_urls(COMPETITOR_NAME, unique_urls, mode="full")
+            log(f"✓ Successfully registered all {len(unique_urls):,} URLs in competitor_urls table.")
+        except Exception as ex_db:
+            log(f"⚠ Warning: Could not register URLs to DB: {ex_db}", "WARNING")
+
+    return unique_urls
+
 # ================= MAIN =================
 
 def main():
+    global URLS_FILE
     sitemap = get_sitemap_url()
+
+    if COLLECT_URLS_ONLY or "--collect-urls" in sys.argv:
+        collect_all_sitemap_urls(sitemap=sitemap, output_file=MASTER_URLS_FILE)
+        sys.exit(0)
+
     log("=" * 60)
     log("Overstock / DRL Parallel Scraper")
     log(f"Timestamp: {SCRAPED_DATE}")
     log(f"Base URL: {CURR_URL}")
     log(f"API Base URL: {API_BASE_URL}")
-    log(f"Sitemap Index: {sitemap}")
-    log(f"Sitemap Offset: {SITEMAP_OFFSET}")
-    log(f"Max Sitemaps: {MAX_SITEMAPS if MAX_SITEMAPS > 0 else 'All'}")
-    log(f"Max URLs per Sitemap: {MAX_URLS_PER_SITEMAP if MAX_URLS_PER_SITEMAP > 0 else 'All'}")
+    log(f"Site Name: {SITE_NAME}")
+    log(f"Chunk Index: {CHUNK_INDEX}")
+    log(f"Total Chunks: {TOTAL_CHUNKS if TOTAL_CHUNKS > 0 else 'N/A'}")
+    log(f"URLs File: {URLS_FILE if URLS_FILE else 'None (Sitemap-driven)'}")
     log(f"Max Workers: {MAX_WORKERS}")
     log(f"Request Delay: {REQUEST_DELAY}s")
     log(f"curl_cffi Available: {HAS_CURL_CFFI}")
@@ -905,145 +1358,213 @@ def main():
     log(f"FlareSolverr Configured: {FLARESOLVERR_URL or 'No'}")
     log(f"Proxy Configured: {'Yes' if PROXY_ENV else 'No (auto-detection)'}")
     log("=" * 60)
-    
-    if not sitemap:
-        log("=" * 60, "ERROR")
-        log(f"ERROR: Could not locate a valid sitemap for {CURR_URL}.", "ERROR")
-        log("The website may be protected by Cloudflare bot challenge/captcha.", "ERROR")
-        log("Please provide one of the following:", "ERROR")
-        log(" 1. Pass SITEMAP_URL directly via workflow inputs or environment variable.", "ERROR")
-        log(" 2. Provide a residential proxy via PROXY / HTTPS_PROXY secrets.", "ERROR")
-        log(" 3. Run FlareSolverr and pass FLARESOLVERR_URL.", "ERROR")
-        log("=" * 60, "ERROR")
-        sys.exit(1)
-    
-    # Load sitemap index
-    log(f"Loading sitemap index from {sitemap}")
-    index = load_xml(sitemap)
-    if index is None:
-        log("Failed to load sitemap index", "ERROR")
-        sys.exit(1)
-    
-    # Extract sitemap URLs
-    ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+
+    urls_to_process = []
     sitemaps = []
-    
-    # Try different XML structures
-    for path in [".//ns:sitemap/ns:loc", ".//sitemap/loc", ".//loc"]:
-        elements = index.findall(path, ns) if "ns:" in path else index.findall(path)
-        if elements:
-            sitemaps = [e.text.strip() for e in elements 
-            if e.text and "product" in e.text.lower()]
-            if sitemaps:
-                break
-    
-    # If no product sitemap found, check if sitemap is directly a urlset or has any sitemaps
-    if not sitemaps:
-        url_elements = index.findall(".//ns:url/ns:loc", ns) if index.find(".//ns:url", ns) is not None else index.findall(".//url/loc")
-        if url_elements:
-            log("Sitemap is a direct product URL set rather than an index")
-            sitemaps = [sitemap]
+
+    use_ftp = os.getenv("USE_FTP_URLS", "").strip().lower() in ("1", "true", "yes") or "--use-ftp-urls" in sys.argv
+    if not URLS_FILE and use_ftp:
+        target_local_urls = f"all_urls_{SITE_NAME}.txt"
+        if not os.path.exists(target_local_urls) or os.path.getsize(target_local_urls) == 0:
+            if not (FTP_HOST and FTP_USER and FTP_PASS):
+                log("FTP credentials (FTP_HOST, FTP_USER, FTP_PASS) are not set in environment; skipping FTP download.", "WARNING")
+            else:
+                remote_ftp_urls = f"{FTP_PATH.rstrip('/')}/urls/all_urls_{SITE_NAME}.txt"
+                log(f"Attempting to download pre-collected URLs from FTP: {remote_ftp_urls}...")
+                try:
+                    import ftplib
+                    ftp_port = FTP_PORT or 21
+                    ftp_client = ftplib.FTP()
+                    ftp_client.connect(FTP_HOST, ftp_port, timeout=30)
+                    ftp_client.login(FTP_USER, FTP_PASS)
+                    with open(target_local_urls, "wb") as _f_ftp:
+                        ftp_client.retrbinary(f"RETR {remote_ftp_urls}", _f_ftp.write)
+                    ftp_client.quit()
+                    if os.path.exists(target_local_urls) and os.path.getsize(target_local_urls) > 0:
+                        log(f"✓ Fetched {os.path.getsize(target_local_urls):,} bytes from FTP for {SITE_NAME}")
+                        URLS_FILE = target_local_urls
+                except Exception as _fe:
+                    log(f"⚠ Could not fetch URLs from FTP ({_fe})", "WARNING")
         else:
-            all_locs = [e.text.strip() for e in index.findall(".//loc") if e.text]
-            sitemaps = all_locs if all_locs else [sitemap]
-    
-    # If still no sitemaps, try regex
-    if not sitemaps:
-        log("No sitemaps found with XML parsing, trying regex", "WARNING")
-    
-    # Apply offset and limit
-    if SITEMAP_OFFSET >= len(sitemaps):
-        log(f"Offset {SITEMAP_OFFSET} exceeds total sitemaps ({len(sitemaps)})", "WARNING")
-        sys.exit(0)
-    
-    end_index = SITEMAP_OFFSET + MAX_SITEMAPS if MAX_SITEMAPS > 0 else len(sitemaps)
-    sitemaps_to_process = sitemaps[SITEMAP_OFFSET:end_index]
-    
-    log(f"Total sitemaps found: {len(sitemaps)}")
-    log(f"Sitemaps to process: {len(sitemaps_to_process)}")
-    
-    # Initialize CSV
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        
-        # Write header
-        writer.writerow([
-            "Ref Product URL",
-            "Ref Product ID",
-            "Ref Varient ID",
-            "Ref Category",
-            "Ref Category URL",
-            "Ref Brand Name",
-            "Ref Product Name",
-            "Ref SKU",
-            "Ref MPN",
-            "Ref GTIN",
-            "Ref Price",
-            "Ref Main Image",
-            "Ref Quantity",
-            "Ref Group Attr 1",
-            "Ref Group Attr 2",
-            "Ref Status",
-            "Additional Product Data",
-            "Date Scrapped"
-        ])
-        
-        # Initialize tracking
-        seen = set()
-        all_product_urls: list = []  # track all sitemap URLs across all sitemaps
-        stats = {
-            'sitemaps_processed': 0,
-            'urls_processed': 0,
-            'products_fetched': 0,
-            'errors': 0
-        }
-        
-        # Process each sitemap
-        for sitemap_url in sitemaps_to_process:
-            stats['sitemaps_processed'] += 1
-            log(f"Processing sitemap {stats['sitemaps_processed']}/{len(sitemaps_to_process)}: {sitemap_url}")
-            
-            # Load product sitemap - NO HEADERS for sitemap
+            log(f"Using already cached {target_local_urls}")
+            URLS_FILE = target_local_urls
+
+    # Mode 1: Pre-partitioned URL list (evenly balanced across runners)
+    if URLS_FILE and os.path.exists(URLS_FILE):
+        log(f"Loading pre-partitioned URLs from {URLS_FILE}")
+        with open(URLS_FILE, "r", encoding="utf-8") as uf:
+            urls_to_process = [line.strip() for line in uf if line.strip() and line.strip().startswith("http")]
+        log(f"Product URLs assigned to this chunk from {URLS_FILE}: {len(urls_to_process):,}")
+
+        # Filter against MySQL Queue
+        if HAS_DB_QUEUE:
+            initial_count = len(urls_to_process)
+            urls_to_process = filter_pending_urls(COMPETITOR_NAME, urls_to_process)
+            log(f"MySQL DB Queue check: {initial_count - len(urls_to_process):,} URLs already completed in DB. Remaining pending: {len(urls_to_process):,}")
+
+    # Mode 2: Legacy Sitemap-offset processing (fallback)
+    else:
+        if not sitemap:
+            log("=" * 60, "ERROR")
+            log(f"ERROR: Could not locate a valid sitemap for {CURR_URL}.", "ERROR")
+            log("The website may be protected by Cloudflare bot challenge/captcha.", "ERROR")
+            log("=" * 60, "ERROR")
+            sys.exit(1)
+
+        log(f"Loading sitemap index from {sitemap}")
+        index = load_xml(sitemap)
+        if index is None:
+            log("Failed to load sitemap index", "ERROR")
+            sys.exit(1)
+
+        ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+        sitemaps = []
+
+        for path in [".//ns:sitemap/ns:loc", ".//sitemap/loc", ".//loc"]:
+            elements = index.findall(path, ns) if "ns:" in path else index.findall(path)
+            if elements:
+                sitemaps = [e.text.strip() for e in elements if e.text and "product" in e.text.lower()]
+                if sitemaps:
+                    break
+
+        if not sitemaps:
+            url_elements = index.findall(".//ns:url/ns:loc", ns) if index.find(".//ns:url", ns) is not None else index.findall(".//url/loc")
+            if url_elements:
+                sitemaps = [sitemap]
+            else:
+                all_locs = [e.text.strip() for e in index.findall(".//loc") if e.text]
+                sitemaps = all_locs if all_locs else [sitemap]
+
+        discovered_urls = []
+        for sitemap_url in sitemaps:
+            log(f"Loading sitemap URLs from: {sitemap_url}")
             xml = load_xml(sitemap_url)
             if not xml:
-                log(f"Failed to load sitemap: {sitemap_url}", "ERROR")
                 continue
-            
-            # Extract product URLs - Overstock product URLs typically contain /product/ or /catalog/
-            urls = []
             for path in [".//ns:url/ns:loc", ".//url/loc", ".//loc"]:
                 elements = xml.findall(path, ns) if "ns:" in path else xml.findall(path)
                 if elements:
-                    urls = [
+                    sm_urls = [
                         e.text.strip()
                         for e in elements
                         if e.text
-                        and not any(ext in e.text for ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg'])
-                        and (
-                            '.html' in e.text
-                        )
+                        and not any(ext in e.text.lower() for ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.pdf', '.css', '.js'])
+                        and '.html' in e.text.lower()
                     ]
-                    if urls:
-                        all_product_urls.extend(urls)  # track sitemap URLs
+                    if sm_urls:
+                        discovered_urls.extend(sm_urls)
                         break
+
+        discovered_urls = list(dict.fromkeys(discovered_urls))
+        total_discovered = len(discovered_urls)
+        log(f"Total unique product URLs discovered across sitemaps: {total_discovered}")
+
+        if total_discovered == 0:
+            log("No product URLs found in any sitemap. Exiting.", "WARNING")
+            sys.exit(0)
+
+        if TOTAL_CHUNKS > 0:
+            chunk_size = (total_discovered + TOTAL_CHUNKS - 1) // TOTAL_CHUNKS
+            start_idx = CHUNK_INDEX * chunk_size
+            end_idx = min(start_idx + chunk_size, total_discovered)
+            if start_idx >= total_discovered:
+                log(f"Chunk {CHUNK_INDEX} out of range for {total_discovered} URLs. Exiting.", "WARNING")
+                sys.exit(0)
+            urls_to_process = discovered_urls[start_idx:end_idx]
+            if HAS_DB_QUEUE:
+                urls_to_process = filter_pending_urls(COMPETITOR_NAME, urls_to_process)
+            log(f"URL Chunking Active: Chunk {CHUNK_INDEX + 1}/{TOTAL_CHUNKS} -> processing {len(urls_to_process)} URLs ({start_idx} to {end_idx} of {total_discovered})")
+        else:
+            if SITEMAP_OFFSET >= len(sitemaps):
+                log(f"Offset {SITEMAP_OFFSET} exceeds total sitemaps ({len(sitemaps)})", "WARNING")
+                sys.exit(0)
+            end_index = SITEMAP_OFFSET + MAX_SITEMAPS if MAX_SITEMAPS > 0 else len(sitemaps)
+            sitemaps_to_process = sitemaps[SITEMAP_OFFSET:end_index]
+            for sm_url in sitemaps_to_process:
+                xml = load_xml(sm_url)
+                if not xml:
+                    continue
+                for path in [".//ns:url/ns:loc", ".//url/loc", ".//loc"]:
+                    elements = xml.findall(path, ns) if "ns:" in path else xml.findall(path)
+                    if elements:
+                        sm_urls = [e.text.strip() for e in elements if e.text and '.html' in e.text.lower()]
+                        if sm_urls:
+                            urls_to_process.extend(sm_urls)
+                            break
+            urls_to_process = list(dict.fromkeys(urls_to_process))
+
+    if MAX_URLS_PER_SITEMAP > 0:
+        original_count = len(urls_to_process)
+        urls_to_process = urls_to_process[:MAX_URLS_PER_SITEMAP]
+        log(f"Limited to {len(urls_to_process)} out of {original_count} URLs")
+    else:
+        log(f"Product URLs assigned to this chunk: {len(urls_to_process)}")
+
+    global csv_file_handle, uploader
+
+    # Initialize periodic FTP streaming
+    uploader = PeriodicFTPUploader(
+        local_csv=OUTPUT_CSV,
+        remote_csv=REMOTE_TEMP_CSV,
+        local_urls=URL_LIST_FILE,
+        remote_urls=REMOTE_TEMP_URLS,
+        sync_items=FTP_SYNC_ITEMS
+    )
+
+    stats = {
+        'sitemaps_processed': len(sitemaps),
+        'urls_processed': 0,
+        'products_fetched': 0,
+        'errors': 0
+    }
+    all_product_urls: list = list(urls_to_process)
+
+    # Immediately persist assigned URLs and trigger initial sync
+    try:
+        with open(URL_LIST_FILE, "w", encoding="utf-8") as _uf:
+            _uf.write("\n".join(all_product_urls))
+        if uploader:
+            uploader.trigger_sync()
+    except Exception as _uex:
+        log(f"[URL-LIST] Early write note: {_uex}", "DEBUG")
+
+    try:
+        # Initialize CSV
+        with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
+            csv_file_handle = f
+            writer = csv.writer(f)
             
-            if not urls:
-                log(f"No product URLs found in sitemap: {sitemap_url}", "WARNING")
-                continue
+            # Write header
+            writer.writerow([
+                "Ref Product URL",
+                "Ref Product ID",
+                "Ref Varient ID",
+                "Ref Category",
+                "Ref Category URL",
+                "Ref Brand Name",
+                "Ref Product Name",
+                "Ref SKU",
+                "Ref MPN",
+                "Ref GTIN",
+                "Ref Price",
+                "Ref Main Image",
+                "Ref Quantity",
+                "Ref Group Attr 1",
+                "Ref Group Attr 2",
+                "Ref Status",
+                "Additional Product Data",
+                "Date Scrapped"
+            ])
+            f.flush()
             
-            # Apply URL limit
-            if MAX_URLS_PER_SITEMAP > 0:
-                original_count = len(urls)
-                urls = urls[:MAX_URLS_PER_SITEMAP]
-                log(f"Limited to {len(urls)} out of {original_count} URLs")
-            else:
-                log(f"Found {len(urls)} product URLs in this sitemap")
+            # Initialize tracking
+            seen = set()
             
             # Process URLs in parallel
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 futures = [
                     executor.submit(process_product_data, url, writer, seen, stats)
-                    for url in urls
+                    for url in urls_to_process
                 ]
                 for future in as_completed(futures):
                     try:
@@ -1054,7 +1575,12 @@ def main():
             
             # Clean up memory
             gc.collect()
-    
+    finally:
+        # Guarantee that whatever data was scraped is pushed to FTP before exiting
+        if uploader:
+            uploader.shutdown(current_count=stats['products_fetched'], file_handle=csv_file_handle)
+        csv_file_handle = None
+
     # Print statistics
     log("=" * 60)
     log("SCRAPING STATISTICS")
@@ -1070,13 +1596,12 @@ def main():
     log(f"Completed: {OUTPUT_CSV}")
     log("=" * 60)
 
-    # Save per-chunk URL list for artifact upload
+    # Save final per-chunk URL list for artifact upload
     if all_product_urls:
-        _url_list_file = f"url_list_{SITE_NAME}_chunk_{SITEMAP_OFFSET}.txt"
         try:
-            with open(_url_list_file, "w", encoding="utf-8") as _uf:
+            with open(URL_LIST_FILE, "w", encoding="utf-8") as _uf:
                 _uf.write("\n".join(all_product_urls))
-            log(f"[URL-LIST] Saved {len(all_product_urls)} URLs to {_url_list_file}")
+            log(f"[URL-LIST] Saved {len(all_product_urls)} URLs to {URL_LIST_FILE}")
         except Exception as _exc:
             log(f"[URL-LIST] Warning: {_exc}", "WARNING")
 

@@ -51,9 +51,9 @@
         "name": "Home Gallery Stores",
         "domain": "homegallerystores.com",
         "url": "https://www.homegallerystores.com",
-        "scraper": "",
-        "status": "pending",
-        "notes": ""
+        "scraper": ".github/workflows/home-gallery-stores.yml",
+        "status": "active",
+        "notes": "Full site scrape with github actions"
     },
     "bisonoffice": {
         "name": "BisonOffice.com",
@@ -115,7 +115,7 @@
         "name": "Unlimited Furniture Group",
         "domain": "unlimitedfurnituregroup.com",
         "url": "https://www.unlimitedfurnituregroup.com",
-        "scraper": "",
+        "scraper": "unlimited_furniture/unlimited_furniture.py",
         "status": "pending",
         "notes": ""
     },
