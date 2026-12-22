@@ -199,7 +199,7 @@ jobs:
           MAX_RUNTIME_HOURS: ${{ github.event.inputs.max_runtime_hours || '6' }}
           CLAIM_LIMIT: ${{ github.event.inputs.claim_limit }}
           PR_ISSUE_TYPE: ${{ github.event.inputs.pr_issue_type || '' }}
-          MAX_RETRY_COUNT: "20"
+          MAX_RETRY_COUNT: "5"
           SCRAPER_WORKER_ID: gshopping-mysql-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.worker_index }}
         run: |
           Xvfb :99 -screen 0 1920x1080x24 &
@@ -293,7 +293,7 @@ jobs:
                       FROM osb_products
                       WHERE scraping_status IN ('pending', 'claimed')
                         AND status = 1
-                        AND (scraping_status = 'claimed' OR COALESCE(retry_count, 0) < 20){issue_sql}
+                        AND (scraping_status = 'claimed' OR COALESCE(retry_count, 0) < 5){issue_sql}
                   """, issue_params)
                   pending_count, claimed_count = cursor.fetchone()
                   break
