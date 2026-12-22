@@ -31,7 +31,7 @@ on:
       total_chunks:
         description: "Parallel workers to run in this account"
         required: true
-        default: "20"
+        default: "25"
         type: string
       products_per_hour:
         description: "Expected products per worker per hour"
@@ -199,12 +199,13 @@ jobs:
           MAX_RUNTIME_HOURS: ${{ github.event.inputs.max_runtime_hours || '6' }}
           CLAIM_LIMIT: ${{ github.event.inputs.claim_limit }}
           PR_ISSUE_TYPE: ${{ github.event.inputs.pr_issue_type || '' }}
+          MAX_RETRY_COUNT: "5"
           SCRAPER_WORKER_ID: gshopping-mysql-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.worker_index }}
         run: |
           Xvfb :99 -screen 0 1920x1080x24 &
           sleep 3
 
-          TOTAL_WORKERS="${{ github.event.inputs.total_chunks || 20 }}"
+          TOTAL_WORKERS="${{ github.event.inputs.total_chunks || 25 }}"
 
           python -u gshopping/gscraper_pg.py \
             --chunk-id ${{ matrix.worker_index }} \
@@ -212,6 +213,7 @@ jobs:
             --products-per-hour "$PRODUCTS_PER_HOUR" \
             --max-runtime-hours "$MAX_RUNTIME_HOURS" \
             --worker-id "$SCRAPER_WORKER_ID" \
+            --max-retry-count "$MAX_RETRY_COUNT" \
             --pr-issue-type "${{ github.event.inputs.pr_issue_type || '' }}"
 
   dispatch_next_round:
@@ -290,7 +292,8 @@ jobs:
                           COALESCE(SUM(CASE WHEN scraping_status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_count
                       FROM osb_products
                       WHERE scraping_status IN ('pending', 'claimed')
-                        AND status = 1{issue_sql}
+                        AND status = 1
+                        AND (scraping_status = 'claimed' OR COALESCE(retry_count, 0) < 5){issue_sql}
                   """, issue_params)
                   pending_count, claimed_count = cursor.fetchone()
                   break

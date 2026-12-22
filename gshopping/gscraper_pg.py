@@ -1446,7 +1446,7 @@ def release_expired_claims(ttl_minutes=60):
             except Exception:
                 pass
 
-def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_issue_type=None):
+def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_issue_type=None, max_retry_count=0):
     """
     Atomically claim up to `limit` pending products using row locks (FOR UPDATE SKIP LOCKED).
     Requires columns: claimed_by, claimed_at; and supports scraping_status='claimed'.
@@ -1494,6 +1494,7 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_
         # Atomic SELECT then UPDATE pattern for MySQL with retry queue ordering
         issue_sql, issue_params = _build_pr_issue_filter(pr_issue_type, alias="p.")
         where_clause = "p.status = 1 AND p.scraping_status = %s"
+        extra_params = list(issue_params)
         if issue_sql:
             where_clause += issue_sql
         else:
@@ -1505,21 +1506,30 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_
             if cursor.fetchone()[0] > 0:
                 where_clause += " AND p.priority > 0"
 
+        if max_retry_count and int(max_retry_count) > 0:
+            where_clause += " AND COALESCE(p.retry_count, 0) < %s"
+            extra_params.append(int(max_retry_count))
+
         cursor.execute(
             f"""
             SELECT p.product_id
             FROM osb_products p
             LEFT JOIN google_shopping_results r ON p.product_id = r.product_id AND r.card_index = 0
             WHERE {where_clause}
-            ORDER BY p.priority DESC, 
+            ORDER BY p.priority DESC,
+                     CASE
+                         WHEN p.last_attempt IS NULL OR COALESCE(p.retry_count, 0) = 0 THEN 0
+                         WHEN p.error_message = 'captcha_failed' THEN 2
+                         ELSE 1
+                     END ASC,
                      CASE WHEN r.google_seller_page_url IS NULL OR r.google_seller_page_url = '' THEN 0 ELSE 1 END ASC,
-                     p.retry_count ASC, 
-                     p.mfr_sales_30d DESC, 
+                     p.retry_count ASC,
+                     p.mfr_sales_30d DESC,
                      p.product_id ASC
             LIMIT %s
             FOR UPDATE OF p SKIP LOCKED
             """,
-            (PENDING_STATUS, *issue_params, int(limit))
+            (PENDING_STATUS, *extra_params, int(limit))
         )
         picked_ids = [row[0] for row in cursor.fetchall()]
 
@@ -1918,18 +1928,33 @@ def release_claimed_products(product_ids, worker_id=None, reason="not_processed"
         placeholders = ", ".join(["%s"] * len(parsed_ids))
 
         if increment_retry or reason in ('captcha_failed', 'scrape_error', 'timeout_error'):
-            cursor.execute(
-                f"""
-                UPDATE osb_products
-                SET scraping_status = 'pending',
-                    retry_count = retry_count + 1,
-                    claimed_by = NULL,
-                    claimed_at = NULL,
-                    error_message = %s
-                WHERE product_id IN ({placeholders})
-                """,
-                (reason, *parsed_ids),
-            )
+            max_retries = _env_int("MAX_RETRY_COUNT", 0)
+            if max_retries and max_retries > 0:
+                cursor.execute(
+                    f"""
+                    UPDATE osb_products
+                    SET scraping_status = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN 'failed' ELSE 'pending' END,
+                        retry_count = COALESCE(retry_count, 0) + 1,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        error_message = %s
+                    WHERE product_id IN ({placeholders})
+                    """,
+                    (int(max_retries), reason, *parsed_ids),
+                )
+            else:
+                cursor.execute(
+                    f"""
+                    UPDATE osb_products
+                    SET scraping_status = 'pending',
+                        retry_count = COALESCE(retry_count, 0) + 1,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        error_message = %s
+                    WHERE product_id IN ({placeholders})
+                    """,
+                    (reason, *parsed_ids),
+                )
         else:
             cursor.execute(
                 f"""
@@ -5143,6 +5168,7 @@ def main():
     parser.add_argument('--total-accounts', type=int, default=8, help='Total number of GitHub accounts used for scraping')
     parser.add_argument('--use-free-proxies', action='store_true', help='Use free public proxies to scrape Google')
     parser.add_argument('--pr-issue-type', type=str, default=os.environ.get("PR_ISSUE_TYPE", ""), help='Optional PR issue type filter (no_match, wrong_matches, missing_products, new_products, or all). Blank keeps existing global queue behavior.')
+    parser.add_argument('--max-retry-count', type=int, default=_env_int("MAX_RETRY_COUNT", 0), help='Skip pending products whose retry_count >= this cap (0 = unlimited).')
     parser.add_argument('--start-sales', type=str, default=None, help='Start sales boundary for this account partition')
     parser.add_argument('--start-id', type=str, default=None, help='Start product ID boundary for this account partition')
     parser.add_argument('--end-sales', type=str, default=None, help='End sales boundary for this account partition')
@@ -5150,6 +5176,7 @@ def main():
     
     args = parser.parse_args()
     pr_issue_type = (args.pr_issue_type or "").strip() or None
+    max_retry_count = int(args.max_retry_count or 0)
     args.claim_limit = int(args.claim_limit) if args.claim_limit is not None else None
     if args.claim_ttl_minutes is None:
         args.claim_ttl_minutes = max(DEFAULT_CLAIM_TTL_MINUTES, int(math.ceil(args.max_runtime_hours * 60)) + 120)
@@ -5242,7 +5269,7 @@ def main():
                 f"limit={effective_claim_limit} ttl={args.claim_ttl_minutes}m "
                 f"runtime={args.max_runtime_hours}h rate={args.products_per_hour}/h"
             )
-            chunk_df = claim_pending_products_from_db(limit=effective_claim_limit, worker_id=args.worker_id, ttl_minutes=args.claim_ttl_minutes, pr_issue_type=pr_issue_type)
+            chunk_df = claim_pending_products_from_db(limit=effective_claim_limit, worker_id=args.worker_id, ttl_minutes=args.claim_ttl_minutes, pr_issue_type=pr_issue_type, max_retry_count=max_retry_count)
             
         if chunk_df.empty:
             print("No claimable pending products found (or claim columns missing).")
