@@ -26,7 +26,6 @@ import pandas as pd
 import argparse
 import re
 import shutil
-import tempfile
 import math
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 import pymysql
@@ -691,21 +690,16 @@ def insert_to_postgres(product_results, seller_results):
     def execute_transaction(conn, cursor):
         create_tables_if_needed()
 
-        # We always want to upsert completed products to database, even if share URL was not extracted.
-        # Exclude transient CAPTCHA failures so they never overwrite existing valid google_shopping_results rows
-        # or delete existing google_shopping_sellers rows.
+        # We always want to upsert completed products to database, even if share URL was not extracted
         retry_product_ids = set()
         valid_product_results = []
         for r in product_results or []:
-            r_status = str(r.get("status", "")).strip().lower()
-            if r_status == "captcha_failed":
-                continue
             valid_product_results.append(r)
 
-        # Gather product_ids from non-captcha results to clean up pre-existing competitor/seller records
-        if valid_product_results:
+        # Gather all product_ids to clean up pre-existing competitor/seller records
+        if product_results:
             parsed_prod_ids = []
-            for r in valid_product_results:
+            for r in product_results:
                 pid = r.get("product_id")
                 if pid:
                     try:
@@ -814,21 +808,6 @@ def insert_to_postgres(product_results, seller_results):
                         typical_price_high_val = None
 
                 full_url = resolved_urls[idx]
-                r_status_lower = str(r.get("status", "")).strip().lower()
-                raw_prod_url = _clean_str(r.get("product_url"), 2048, default=None)
-                raw_full_url = _clean_str(full_url, 2048, default=None)
-                is_valid_gs_url = bool(
-                    raw_prod_url and (
-                        raw_prod_url.startswith("https://www.google.com/search?ibp=oshop")
-                        or raw_prod_url.startswith("https://share.google/")
-                    )
-                )
-                if r_status_lower in (
-                    "no_products", "no_match", "selection_error",
-                    "product_not_clickable", "error", "timeout_error"
-                ) and not is_valid_gs_url:
-                    raw_prod_url = None
-                    raw_full_url = None
 
                 prod_values.append((
                      _clean_int(r.get("product_id")),
@@ -856,8 +835,8 @@ def insert_to_postgres(product_results, seller_results):
                      json.dumps(parse_jsonb_field(r.get("attributes"))),
                      _clean_str(r.get("last_response"), default=''),
                      _clean_str(r.get("osb_url_match"), 1024),
-                     raw_prod_url,
-                     raw_full_url,
+                     _clean_str(r.get("product_url"), 2048),
+                     _clean_str(full_url, 2048),
                      _clean_str(r.get("cid"), 64),
                      _clean_str(r.get("pid"), 64),
                      int(r.get("osb_position", 0) or 0),
@@ -1446,7 +1425,7 @@ def release_expired_claims(ttl_minutes=60):
             except Exception:
                 pass
 
-def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_issue_type=None):
+def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_issue_type=None, max_retry_count=0):
     """
     Atomically claim up to `limit` pending products using row locks (FOR UPDATE SKIP LOCKED).
     Requires columns: claimed_by, claimed_at; and supports scraping_status='claimed'.
@@ -1494,6 +1473,7 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_
         # Atomic SELECT then UPDATE pattern for MySQL with retry queue ordering
         issue_sql, issue_params = _build_pr_issue_filter(pr_issue_type, alias="p.")
         where_clause = "p.status = 1 AND p.scraping_status = %s"
+        extra_params = list(issue_params)
         if issue_sql:
             where_clause += issue_sql
         else:
@@ -1505,21 +1485,30 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_
             if cursor.fetchone()[0] > 0:
                 where_clause += " AND p.priority > 0"
 
+        if max_retry_count and int(max_retry_count) > 0:
+            where_clause += " AND COALESCE(p.retry_count, 0) < %s"
+            extra_params.append(int(max_retry_count))
+
         cursor.execute(
             f"""
             SELECT p.product_id
             FROM osb_products p
             LEFT JOIN google_shopping_results r ON p.product_id = r.product_id AND r.card_index = 0
             WHERE {where_clause}
-            ORDER BY p.priority DESC, 
+            ORDER BY p.priority DESC,
+                     CASE
+                         WHEN p.last_attempt IS NULL OR COALESCE(p.retry_count, 0) = 0 THEN 0
+                         WHEN p.error_message = 'captcha_failed' THEN 2
+                         ELSE 1
+                     END ASC,
                      CASE WHEN r.google_seller_page_url IS NULL OR r.google_seller_page_url = '' THEN 0 ELSE 1 END ASC,
-                     p.retry_count ASC, 
-                     p.mfr_sales_30d DESC, 
+                     p.retry_count ASC,
+                     p.mfr_sales_30d DESC,
                      p.product_id ASC
             LIMIT %s
             FOR UPDATE OF p SKIP LOCKED
             """,
-            (PENDING_STATUS, *issue_params, int(limit))
+            (PENDING_STATUS, *extra_params, int(limit))
         )
         picked_ids = [row[0] for row in cursor.fetchall()]
 
@@ -1570,44 +1559,6 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60, pr_
                 conn.close()
             except Exception:
                 pass
-
-def get_product_ids_in_boundary(start_sales, start_id, end_sales, end_id):
-    """Fetch all active products (status = 1) in the sorted boundary, regardless of scraping_status."""
-    conn = None
-    cursor = None
-    try:
-        conn = _get_pg_conn()
-        cursor = conn.cursor()
-        create_tables_if_needed()
-        
-        params = []
-        clauses = ["status = 1"]
-        if start_id:
-            sales_val = int(start_sales) if (start_sales is not None and start_sales != '') else 0
-            params.extend([sales_val, sales_val, str(start_id)])
-            clauses.append("(mfr_sales_30d < %s OR (mfr_sales_30d = %s AND product_id >= %s))")
-        if end_id:
-            sales_val = int(end_sales) if (end_sales is not None and end_sales != '') else 0
-            params.extend([sales_val, sales_val, str(end_id)])
-            clauses.append("(mfr_sales_30d > %s OR (mfr_sales_30d = %s AND product_id <= %s))")
-            
-        query = f"""
-            SELECT product_id 
-            FROM osb_products 
-            WHERE {" AND ".join(clauses)}
-            ORDER BY mfr_sales_30d DESC, product_id ASC
-        """
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
-        return [r[0] for r in rows]
-    except Exception as e:
-        print(f"Error fetching product IDs in boundary: {e}")
-        return []
-    finally:
-        if cursor:
-            cursor.close()
-        if conn:
-            conn.close()
 
 def claim_specific_products_from_db(product_ids, worker_id=None, limit=30, ttl_minutes=60):
     """Claim only from the pre-selected static list of product IDs."""
@@ -1918,18 +1869,33 @@ def release_claimed_products(product_ids, worker_id=None, reason="not_processed"
         placeholders = ", ".join(["%s"] * len(parsed_ids))
 
         if increment_retry or reason in ('captcha_failed', 'scrape_error', 'timeout_error'):
-            cursor.execute(
-                f"""
-                UPDATE osb_products
-                SET scraping_status = 'pending',
-                    retry_count = retry_count + 1,
-                    claimed_by = NULL,
-                    claimed_at = NULL,
-                    error_message = %s
-                WHERE product_id IN ({placeholders})
-                """,
-                (reason, *parsed_ids),
-            )
+            max_retries = _env_int("MAX_RETRY_COUNT", 0)
+            if max_retries and max_retries > 0:
+                cursor.execute(
+                    f"""
+                    UPDATE osb_products
+                    SET scraping_status = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN 'failed' ELSE 'pending' END,
+                        retry_count = COALESCE(retry_count, 0) + 1,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        error_message = %s
+                    WHERE product_id IN ({placeholders})
+                    """,
+                    (int(max_retries), reason, *parsed_ids),
+                )
+            else:
+                cursor.execute(
+                    f"""
+                    UPDATE osb_products
+                    SET scraping_status = 'pending',
+                        retry_count = COALESCE(retry_count, 0) + 1,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        error_message = %s
+                    WHERE product_id IN ({placeholders})
+                    """,
+                    (reason, *parsed_ids),
+                )
         else:
             cursor.execute(
                 f"""
@@ -2663,9 +2629,6 @@ def get_chrome_major_version():
         print(f"Error detecting Chrome version: {e}")
     return None
 
-_DRIVER_INIT_LOCK = threading.Lock()
-
-
 def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=False):
     last_err = None
     
@@ -2725,26 +2688,14 @@ def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=
                 uc_kwargs["version_main"] = major_ver
             
             if chromedriver_bin and os.path.exists(chromedriver_bin):
-                # Give each worker thread its own copy of chromedriver so undetected_chromedriver's
-                # in-place binary patching does not hit [Errno 26] Text file busy under concurrency.
-                thread_driver_dir = os.path.join(
-                    tempfile.gettempdir(),
-                    f"chromedriver_{os.getpid()}_{threading.get_ident()}"
-                )
-                os.makedirs(thread_driver_dir, exist_ok=True)
-                thread_chromedriver_bin = os.path.join(thread_driver_dir, os.path.basename(chromedriver_bin))
-                if not os.path.exists(thread_chromedriver_bin):
-                    shutil.copy2(chromedriver_bin, thread_chromedriver_bin)
-                    os.chmod(thread_chromedriver_bin, 0o755)
-                uc_kwargs["driver_executable_path"] = thread_chromedriver_bin
-                print(f"✓ Using per-thread ChromeDriver binary: {thread_chromedriver_bin}")
+                uc_kwargs["driver_executable_path"] = chromedriver_bin
+                print(f"✓ Using pre-configured ChromeDriver binary: {chromedriver_bin}")
                 
             if chrome_bin and os.path.exists(chrome_bin):
                 uc_kwargs["browser_executable_path"] = chrome_bin
                 print(f"✓ Using pre-configured Chrome binary: {chrome_bin}")
 
-            with _DRIVER_INIT_LOCK:
-                driver = uc.Chrome(**uc_kwargs)
+            driver = uc.Chrome(**uc_kwargs)
 
             # Wait up to 5 seconds for initial browser window to attach
             start_w = time.time()
@@ -3386,36 +3337,6 @@ def get_product_about_info(driver):
     return json.dumps(product_info)
 
 
-def resolve_google_goto_url(raw_url):
-    """Resolve Google Shopping /goto redirect URLs to their destination URL."""
-    if not raw_url:
-        return ""
-    cleaned = str(raw_url).strip()
-    try:
-        parsed = urlparse(cleaned)
-        if "google." in (parsed.netloc or "").lower() and parsed.path.rstrip("/") == "/goto":
-            import requests
-            resp = requests.get(
-                cleaned,
-                allow_redirects=False,
-                stream=True,
-                timeout=10,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                },
-            )
-            try:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = (resp.headers.get("Location") or "").strip()
-                    if location.startswith("http"):
-                        return location
-            finally:
-                resp.close()
-    except Exception:
-        pass
-    return cleaned
-
-
 def normalize_url_path_slug(raw_url):
     """Return normalized last path segment (slug), removing query/fragment."""
     try:
@@ -3876,8 +3797,7 @@ def populate_offers_for_selected_product(driver, result, product_id, osb_url, fa
         osb_position = sellers.index(search_seller) + 1
         for competitor in competitors:
             if competitor['seller'] == search_seller:
-                resolved_seller_url = resolve_google_goto_url(competitor.get('seller_url', ''))
-                seller_slug = normalize_url_path_slug(resolved_seller_url)
+                seller_slug = normalize_url_path_slug(competitor.get('seller_url', ''))
                 osb_id = seller_slug
                 target_slug = normalize_url_path_slug(osb_url)
                 if seller_slug and target_slug:
@@ -4868,10 +4788,8 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
                         if 'card_index' not in scraped_data:
                             scraped_data['card_index'] = 1
                         
-                        # Queue non-captcha results for batch database writing;
-                        # captcha_failed items are released back to pending via release_claimed_products.
-                        if str(scraped_data.get('status', '')).strip().lower() != 'captcha_failed':
-                            db_queue.put(scraped_data)
+                        # Queue the scraped data for batch database writing
+                        db_queue.put(scraped_data)
 
                         # Add to thread-safe results for local CSV files
                         with results_lock:
@@ -5143,13 +5061,11 @@ def main():
     parser.add_argument('--total-accounts', type=int, default=8, help='Total number of GitHub accounts used for scraping')
     parser.add_argument('--use-free-proxies', action='store_true', help='Use free public proxies to scrape Google')
     parser.add_argument('--pr-issue-type', type=str, default=os.environ.get("PR_ISSUE_TYPE", ""), help='Optional PR issue type filter (no_match, wrong_matches, missing_products, new_products, or all). Blank keeps existing global queue behavior.')
-    parser.add_argument('--start-sales', type=str, default=None, help='Start sales boundary for this account partition')
-    parser.add_argument('--start-id', type=str, default=None, help='Start product ID boundary for this account partition')
-    parser.add_argument('--end-sales', type=str, default=None, help='End sales boundary for this account partition')
-    parser.add_argument('--end-id', type=str, default=None, help='End product ID boundary for this account partition')
+    parser.add_argument('--max-retry-count', type=int, default=_env_int("MAX_RETRY_COUNT", 0), help='Skip pending products whose retry_count >= this cap (0 = unlimited).')
     
     args = parser.parse_args()
     pr_issue_type = (args.pr_issue_type or "").strip() or None
+    max_retry_count = int(args.max_retry_count or 0)
     args.claim_limit = int(args.claim_limit) if args.claim_limit is not None else None
     if args.claim_ttl_minutes is None:
         args.claim_ttl_minutes = max(DEFAULT_CLAIM_TTL_MINUTES, int(math.ceil(args.max_runtime_hours * 60)) + 120)
@@ -5213,36 +5129,13 @@ def main():
                 limit=len(worker_product_ids), 
                 ttl_minutes=args.claim_ttl_minutes
             )
-        elif args.start_id or args.end_id:
-            print(f"Boundary partition mode: start=({args.start_sales}, {args.start_id}) end=({args.end_sales}, {args.end_id})")
-            product_ids = get_product_ids_in_boundary(args.start_sales, args.start_id, args.end_sales, args.end_id)
-            M = len(product_ids)
-            print(f"Total products in account boundary: {M}")
-            if M == 0:
-                print("No products in boundary. Exiting.")
-                sys.exit(0)
-
-            base_rows = M // args.total_chunks
-            remainder = M % args.total_chunks
-            limit = base_rows + (1 if args.chunk_id <= remainder else 0)
-            offset = (args.chunk_id - 1) * base_rows + min(args.chunk_id - 1, remainder)
-
-            worker_product_ids = product_ids[offset : offset + limit]
-            print(f"Worker chunk {args.chunk_id} of {args.total_chunks}: Slice size={len(worker_product_ids)} (Offset={offset}, Limit={limit})")
-
-            chunk_df = claim_specific_products_from_db(
-                worker_product_ids,
-                worker_id=args.worker_id,
-                limit=effective_claim_limit,
-                ttl_minutes=args.claim_ttl_minutes
-            )
         else:
             print(
                 f"DB claim queue enabled: worker={_get_worker_id(args.worker_id)} "
                 f"limit={effective_claim_limit} ttl={args.claim_ttl_minutes}m "
                 f"runtime={args.max_runtime_hours}h rate={args.products_per_hour}/h"
             )
-            chunk_df = claim_pending_products_from_db(limit=effective_claim_limit, worker_id=args.worker_id, ttl_minutes=args.claim_ttl_minutes, pr_issue_type=pr_issue_type)
+            chunk_df = claim_pending_products_from_db(limit=effective_claim_limit, worker_id=args.worker_id, ttl_minutes=args.claim_ttl_minutes, pr_issue_type=pr_issue_type, max_retry_count=max_retry_count)
             
         if chunk_df.empty:
             print("No claimable pending products found (or claim columns missing).")
@@ -5310,4 +5203,3 @@ def main():
 
 if __name__ == "__main__":
     main()
- 
